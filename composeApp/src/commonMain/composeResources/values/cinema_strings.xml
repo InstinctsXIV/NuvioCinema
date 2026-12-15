@@ -1,0 +1,17 @@
+<resources>
+    <string name="cinema_collapse_sidebar">Collapse sidebar</string>
+    <string name="cinema_expand_sidebar">Expand sidebar</string>
+    <string name="cinema_clear_search_history">Clear history</string>
+    <string name="cinema_brand">NUVIO / CINEMA</string>
+    <string name="cinema_discover">THE SCREENING ROOM</string>
+    <string name="cinema_home_title">Find your next great watch.</string>
+    <string name="cinema_home_subtitle">Your films, series and collections. A little closer.</string>
+    <string name="cinema_spotlight">IN THE SPOTLIGHT</string>
+    <string name="cinema_holiday_badge">Holiday Edition</string>
+    <string name="cinema_previous">Previous spotlight</string>
+    <string name="cinema_next">Next spotlight</string>
+    <string name="cinema_details">EXPLORE THIS TITLE</string>
+    <string name="cinema_detail_label">THE FEATURE PRESENTATION</string>
+    <string name="cinema_player_label">NOW SCREENING</string>
+    <string name="cinema_footer">YOUR COLLECTION.\nA BIGGER SCREEN.</string>
+</resources>
