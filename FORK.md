@@ -85,7 +85,7 @@ default so non-RTX GPUs remain fully supported.
 ## References
 
 - Upstream: https://github.com/NuvioMedia/NuvioDesktop
-- TV performance reference: https://github.com/ysosrs123/NuvioTV-Fork
+- Nuvio Arc (by ysosrs) — design & performance reference: https://github.com/ysosrs123/NuvioTV-Fork
 - MPV option semantics: https://mpv.io/manual/stable/
 - Java: https://adoptium.net/temurin/releases/?version=17
 - Microsoft build tools: https://visualstudio.microsoft.com/downloads/

@@ -75,6 +75,15 @@ Linux:
 
 The shared app is built with Kotlin Multiplatform and Compose Multiplatform.
 
+## Credits & Acknowledgements
+
+**Nuvio Cinema** is an independent Windows desktop fork based on:
+
+- **Official Nuvio Desktop** ([NuvioMedia/NuvioDesktop](https://github.com/NuvioMedia/NuvioDesktop)) — upstream foundation, core player architecture, and original Nuvio project.
+- **Nuvio Arc** by **ysosrs** ([ysosrs123/NuvioTV-Fork](https://github.com/ysosrs123/NuvioTV-Fork)) — design, visual theming, and playback/UX inspiration.
+
+All upstream copyright, attributions, and GPL-3.0 licensing terms are preserved. See [FORK.md](./FORK.md) and [CINEMA-FEATURES.md](./CINEMA-FEATURES.md) for fork details.
+
 ## License
 
 [GNU General Public License v3.0](./LICENSE)
