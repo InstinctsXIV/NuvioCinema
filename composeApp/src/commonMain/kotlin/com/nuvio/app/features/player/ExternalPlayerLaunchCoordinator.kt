@@ -1,0 +1,176 @@
+package com.nuvio.app.features.player
+
+import com.nuvio.app.features.downloads.DownloadSubtitles
+import com.nuvio.app.features.player.skip.SkipInterval
+import com.nuvio.app.features.player.skip.SkipIntervalLookup
+import com.nuvio.app.features.player.skip.SkipIntroRepository
+import com.nuvio.app.features.player.skip.resolveSkipIntervalLookup
+import com.nuvio.app.features.player.skip.resolveTmdbSeriesSkipLookup
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.put
+import nuvio.composeapp.generated.resources.Res
+import nuvio.composeapp.generated.resources.player_external_downloading_subtitles
+import nuvio.composeapp.generated.resources.player_external_loading_subtitles
+import org.jetbrains.compose.resources.getString
+
+private const val SkipSegmentResolveTimeoutMs = 8_000L
+
+// Skip resolution runs on an app-lifetime scope rather than the caller's (often
+// composition-bound) scope, so navigating to the external player cannot cancel an
+// in-flight network lookup partway through.
+private val skipResolveScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+/**
+ * Orchestrates the full external player launch flow:
+ * fetches subtitles if forwarding is enabled, downloads them to local cache,
+ * resolves episode or movie skip segments if enabled, then returns an enriched
+ * request for the caller to dispatch.
+ */
+suspend fun prepareExternalPlayerLaunch(
+    request: ExternalPlayerPlaybackRequest,
+    type: String,
+    videoId: String,
+    contentId: String? = null,
+    forwardSubtitles: Boolean,
+    sendSkipSegments: Boolean,
+    preferredLanguage: String,
+    secondaryLanguage: String?,
+    subtitleExtras: SubtitleRequestExtras? = null,
+    onOverlayMessage: (String?) -> Unit,
+): ExternalPlayerPlaybackRequest = coroutineScope {
+    var result = request.copy(skipSegmentsJson = null)
+
+    val subtitlesDeferred = if (forwardSubtitles && !preferredLanguage.equals(SubtitleLanguageOption.NONE, ignoreCase = true)) {
+        async {
+            onOverlayMessage(getString(Res.string.player_external_loading_subtitles))
+
+            val downloadedSubtitles = DownloadSubtitles.localSubtitles(request.sourceUrl)
+            val subtitles = if (downloadedSubtitles.isNotEmpty()) {
+                downloadedSubtitles
+                    .filter {
+                        languageMatchesPreference(it.language, preferredLanguage) ||
+                            (secondaryLanguage != null && languageMatchesPreference(it.language, secondaryLanguage))
+                    }
+                    .map { SubtitleInput(it.url, it.name ?: it.language, it.language) }
+                    .ifEmpty { null }
+            } else {
+                SubtitleForwarder.fetchForExternalPlayer(
+                    type = type,
+                    videoId = videoId,
+                    preferredLanguage = preferredLanguage,
+                    secondaryLanguage = secondaryLanguage,
+                    extras = subtitleExtras,
+                )
+            }
+
+            if (subtitles != null) {
+                onOverlayMessage(getString(Res.string.player_external_downloading_subtitles))
+                val cachedSubtitles = SubtitleCacheProvider.cacheForExternalPlayer(subtitles)
+                // Fallback: use original URLs if caching fails
+                cachedSubtitles ?: subtitles
+            } else {
+                null
+            }
+        }
+    } else {
+        null
+    }
+
+    val skipSegmentsDeferred = if (sendSkipSegments) {
+        async { resolveSkipSegmentsJson(type, videoId, request.season, request.episode, contentId) }
+    } else {
+        null
+    }
+
+    subtitlesDeferred?.await()?.let { subtitles ->
+        result = result.copy(subtitles = subtitles)
+    }
+    skipSegmentsDeferred?.await()?.let { skipSegmentsJson ->
+        result = result.copy(skipSegmentsJson = skipSegmentsJson)
+    }
+
+    return@coroutineScope result
+}
+
+/**
+ * Resolves episode or movie skip segments for the given content and serializes them to the
+ * JSON contract understood by supporting external players: a JSON array of objects with
+ * `type` (String), `start` (seconds) and `end` (seconds). Returns null if nothing resolved.
+ *
+ * Bounded by a timeout so a slow provider never delays the player launch. Resolution is
+ * intentionally independent of the in-app skip-intro toggle (requireSkipIntroEnabled = false):
+ * this is its own opt-in setting.
+ */
+private suspend fun resolveSkipSegmentsJson(
+    type: String,
+    videoId: String,
+    season: Int?,
+    episode: Int?,
+    contentId: String?,
+): String? {
+    val imdbFromContent = contentId?.trim()?.substringBefore(':')?.takeIf { it.startsWith("tt", ignoreCase = true) }
+    val intervals = skipResolveScope.async {
+        withTimeoutOrNull(SkipSegmentResolveTimeoutMs) {
+            if (type.equals("movie", ignoreCase = true)) {
+                return@withTimeoutOrNull SkipIntroRepository.getMovieSkipIntervals(
+                    contentId, videoId, requireSkipIntroEnabled = false,
+                )
+            }
+            when (val lookup = resolveSkipIntervalLookup(videoId, season, episode, fallbackImdbId = imdbFromContent)) {
+                is SkipIntervalLookup.Mal -> SkipIntroRepository.getSkipIntervalsForMal(
+                    malId = lookup.malId,
+                    episode = lookup.episode,
+                    requireSkipIntroEnabled = false,
+                    imdbId = imdbFromContent,
+                    imdbSeason = season,
+                    imdbEpisode = episode ?: lookup.episode,
+                )
+                is SkipIntervalLookup.Kitsu -> SkipIntroRepository.getSkipIntervalsForKitsu(
+                    kitsuId = lookup.kitsuId,
+                    episode = lookup.episode,
+                    requireSkipIntroEnabled = false,
+                    imdbId = imdbFromContent,
+                    imdbSeason = season,
+                    imdbEpisode = episode ?: lookup.episode,
+                )
+                is SkipIntervalLookup.Imdb -> SkipIntroRepository.getSkipIntervals(
+                    imdbId = lookup.imdbId,
+                    season = lookup.season,
+                    episode = lookup.episode,
+                    requireSkipIntroEnabled = false,
+                )
+                null -> {
+                    val tmdb = resolveTmdbSeriesSkipLookup(videoId, contentId, season, episode)
+                        ?: return@withTimeoutOrNull null
+                    SkipIntroRepository.getSkipIntervalsForTmdb(
+                        tmdbId = tmdb.tmdbId,
+                        season = tmdb.season,
+                        episode = tmdb.episode,
+                        requireSkipIntroEnabled = false,
+                    )
+                }
+            }
+        }
+    }.await()
+
+    if (intervals.isNullOrEmpty()) return null
+    return intervals.toSkipSegmentsJson()
+}
+
+internal fun List<SkipInterval>.toSkipSegmentsJson(): String =
+    buildJsonArray {
+        forEach { interval ->
+            addJsonObject {
+                put("type", if (interval.type == "movie-credits") "end-credits" else interval.type)
+                put("start", interval.startTime)
+                put("end", interval.endTime)
+            }
+        }
+    }.toString()
