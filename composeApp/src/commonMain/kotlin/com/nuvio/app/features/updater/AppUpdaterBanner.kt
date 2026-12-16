@@ -49,6 +49,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.nuvio.app.isDesktop
+import kotlinx.coroutines.delay
 import com.nuvio.app.core.build.AppFeaturePolicy
 import com.nuvio.app.core.ui.AppTheme
 import com.nuvio.app.core.ui.DialogButton
@@ -92,6 +94,7 @@ fun AppUpdaterHost(
     var showReleaseNotes by rememberSaveable { mutableStateOf(false) }
 
     LaunchedEffect(controller) {
+        if (isDesktop) delay(3_000L)
         controller.ensureAutoCheckStarted()
     }
     LaunchedEffect(state.update?.tag) {

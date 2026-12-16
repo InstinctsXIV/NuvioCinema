@@ -54,6 +54,38 @@ class DesktopCacheTest {
         }
     }
 
+    @Test
+    fun versioned_files_are_reused_and_old_versions_pruned() {
+        val namespace = "test-${UUID.randomUUID()}"
+        try {
+            val v1Dir = DesktopCache.installVersionedFiles(
+                namespace = namespace,
+                files = mapOf("controls.js" to "console.log(1);".encodeToByteArray()),
+            )
+            val targetV1 = v1Dir.resolve("controls.js")
+            val sentinel = java.nio.file.attribute.FileTime.fromMillis(1_000L)
+            Files.setLastModifiedTime(targetV1, sentinel)
+
+            val v1Repeat = DesktopCache.installVersionedFiles(
+                namespace = namespace,
+                files = mapOf("controls.js" to "console.log(1);".encodeToByteArray()),
+            )
+            assertEquals(v1Dir, v1Repeat)
+            assertEquals(sentinel, Files.getLastModifiedTime(targetV1))
+
+            val v2Dir = DesktopCache.installVersionedFiles(
+                namespace = namespace,
+                files = mapOf("controls.js" to "console.log(22);".encodeToByteArray()),
+            )
+            assertNotEquals(v1Dir, v2Dir)
+            assertContentEquals("console.log(22);".encodeToByteArray(), Files.readAllBytes(v2Dir.resolve("controls.js")))
+            assertTrue(Files.exists(v2Dir))
+            assertFalse(Files.exists(v1Dir))
+        } finally {
+            deleteRecursively(DesktopStorage.cacheDir.resolve(namespace))
+        }
+    }
+
     private fun jarResource(jar: Path, bytes: ByteArray): URL {
         JarOutputStream(Files.newOutputStream(jar)).use { output ->
             output.putNextEntry(JarEntry("native/lib.bin"))

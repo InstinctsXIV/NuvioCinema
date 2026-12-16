@@ -5,6 +5,8 @@ import androidx.compose.ui.graphics.toArgb
 import com.nuvio.app.core.ui.AppTheme
 import com.nuvio.app.core.ui.CustomThemeColors
 import com.nuvio.app.core.ui.ThemeColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.awt.Window
 
 private const val NuvioWindowBackgroundRgb = 0x0B0D12
@@ -85,6 +87,25 @@ internal fun applyNativeDesktopWindowChrome(
 ) {
     if (DesktopHostOs.current != DesktopHostOs.WINDOWS || !window.isDisplayable) return
     applyWindowsWindowChrome(window, chromeColors)
+}
+
+internal suspend fun applyNativeDesktopWindowChromeAsync(
+    window: Window,
+    chromeColors: DesktopWindowChromeColors = resolveDesktopWindowChromeColors(AppTheme.WHITE, amoled = false),
+) {
+    if (DesktopHostOs.current != DesktopHostOs.WINDOWS || !window.isDisplayable) return
+    val hwnd = runCatching { AwtNativeViewResolver.resolveNativeViewPointer(window) }.getOrNull() ?: return
+    withContext(Dispatchers.IO) {
+        runCatching {
+            NativePlayerBridge.applyWindowChrome(
+                windowHwnd = hwnd,
+                darkMode = true,
+                captionColorRgb = chromeColors.captionColorRgb,
+                borderColorRgb = chromeColors.borderColorRgb,
+                textColorRgb = chromeColors.textColorRgb,
+            )
+        }
+    }
 }
 
 private fun applyWindowsWindowChrome(window: Window, chromeColors: DesktopWindowChromeColors) {

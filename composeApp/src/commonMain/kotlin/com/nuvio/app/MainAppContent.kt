@@ -569,8 +569,11 @@ internal fun MainAppContent(
     LaunchedEffect(appContentGeneration) {
         if (!ownsAppRuntime) return@LaunchedEffect
         NetworkStatusRepository.ensureStarted()
-        EpisodeReleaseNotificationsRepository.refreshAsync()
-        kotlinx.coroutines.delay(5_000)
+        launch {
+            if (isDesktop) kotlinx.coroutines.delay(1_500L)
+            EpisodeReleaseNotificationsRepository.refreshAsync()
+        }
+        kotlinx.coroutines.delay(if (isDesktop) 350L else 5_000L)
         initialHomeReady = true
     }
 
@@ -2164,7 +2167,7 @@ internal fun MainAppContent(
             androidx.compose.animation.AnimatedVisibility(
                 visibleState = launchOverlayState,
                 enter = fadeIn(),
-                exit = fadeOut(androidx.compose.animation.core.tween(400)),
+                exit = fadeOut(androidx.compose.animation.core.tween(if (isDesktop) 150 else 400)),
             ) {
                 AppLaunchOverlay(
                     profile = launchOverlayProfile,

@@ -23,5 +23,7 @@ private val runtimeLanes = Array(4) { index ->
         Thread(runnable, "cinema-js-lane-$index").apply { isDaemon = true }
     }.asCoroutineDispatcher()
 }
-internal fun pluginRuntimeDispatcher(): CoroutineDispatcher =
-    runtimeLanes[Math.floorMod(runtimeLaneIndex.getAndIncrement(), runtimeLanes.size)]
+internal fun pluginRuntimeDispatcher(): CoroutineDispatcher {
+    com.nuvio.app.features.plugins.configureDesktopQuickJsLibrary()
+    return runtimeLanes[Math.floorMod(runtimeLaneIndex.getAndIncrement(), runtimeLanes.size)]
+}

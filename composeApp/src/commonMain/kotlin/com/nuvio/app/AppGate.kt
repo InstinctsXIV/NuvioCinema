@@ -63,27 +63,41 @@ import com.nuvio.app.features.watchprogress.ContinueWatchingPreferencesRepositor
 import com.nuvio.app.features.watchprogress.ContinueWatchingEnrichmentCache
 import com.nuvio.app.features.watchprogress.WatchProgressRepository
 import com.nuvio.app.navigation.AppRoute
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private val deferredWarmScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
 internal suspend fun warmProfileBoundRepositories() {
-    withContext(Dispatchers.Default) {
-        AddonRepository.initialize()
-        CollectionRepository.initialize()
-        val enabledAddons = AddonRepository.uiState.value.addons.enabledAddons()
-        ContinueWatchingPreferencesRepository.ensureLoaded()
-        DownloadsRepository.ensureLoaded()
-        EpisodeReleaseNotificationsRepository.ensureLoaded()
-        HomeCatalogSettingsRepository.syncCatalogs(enabledAddons)
-        LibraryRepository.ensureLoaded()
-        P2pSettingsRepository.ensureLoaded()
-        PlayerSettingsRepository.ensureLoaded()
-        TraktAuthRepository.ensureLoaded()
-        TraktSettingsRepository.ensureLoaded()
-        WatchedRepository.ensureLoaded()
-        WatchProgressRepository.ensureLoaded()
-        ContinueWatchingEnrichmentCache.warm(ProfileRepository.activeProfileId)
+    val activeProfileId = ProfileRepository.activeProfileId
+    withContext(Dispatchers.IO) {
+        coroutineScope {
+            launch {
+                AddonRepository.initialize()
+                val enabledAddons = AddonRepository.uiState.value.addons.enabledAddons()
+                HomeCatalogSettingsRepository.syncCatalogs(enabledAddons)
+            }
+            launch { CollectionRepository.initialize() }
+            launch { ContinueWatchingPreferencesRepository.ensureLoaded() }
+            launch { LibraryRepository.ensureLoaded() }
+            launch { WatchedRepository.ensureLoaded() }
+            launch { WatchProgressRepository.ensureLoaded() }
+            launch { ContinueWatchingEnrichmentCache.warm(activeProfileId) }
+        }
+    }
+    deferredWarmScope.launch {
+        coroutineScope {
+            launch { DownloadsRepository.ensureLoaded() }
+            launch { EpisodeReleaseNotificationsRepository.ensureLoaded() }
+            launch { P2pSettingsRepository.ensureLoaded() }
+            launch { PlayerSettingsRepository.ensureLoaded() }
+            launch { TraktAuthRepository.ensureLoaded() }
+            launch { TraktSettingsRepository.ensureLoaded() }
+        }
         CollectionSyncService.startObserving()
         ProfileSettingsSync.startObserving()
     }
@@ -153,7 +167,7 @@ internal fun AppGate(
         NetworkStatusRepository.ensureStarted()
         MemberAccessRepository.ensureStarted()
         ProfileRepository.loadCachedProfiles()
-        AvatarRepository.fetchAvatars()
+        launch { AvatarRepository.fetchAvatars() }
     }
 
     val authState by AuthRepository.state.collectAsStateWithLifecycle()
@@ -473,8 +487,12 @@ internal fun AppGate(
             targetState = gateScreen,
             label = "app_gate",
             transitionSpec = {
-                (fadeIn(tween(400)) + scaleIn(tween(400), initialScale = 0.94f))
-                    .togetherWith(fadeOut(tween(250)))
+                if (isDesktop) {
+                    fadeIn(tween(120)).togetherWith(fadeOut(tween(100)))
+                } else {
+                    (fadeIn(tween(400)) + scaleIn(tween(400), initialScale = 0.94f))
+                        .togetherWith(fadeOut(tween(250)))
+                }
             },
         ) { currentGate ->
             when (currentGate) {

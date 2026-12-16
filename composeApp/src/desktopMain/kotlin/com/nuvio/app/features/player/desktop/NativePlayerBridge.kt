@@ -162,6 +162,9 @@ internal object NativePlayerBridge {
             if (DesktopHostOs.current == DesktopHostOs.WINDOWS ||
                 DesktopHostOs.current == DesktopHostOs.LINUX
             ) {
+                if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
+                    runCatching { Thread.sleep(2_500L) }
+                }
                 runCatching { warmupWebView2(controlsPage.url) }
             }
             if (DesktopHostOs.current == DesktopHostOs.WINDOWS) {
@@ -385,13 +388,22 @@ internal object NativePlayerBridge {
     )
 }
 
+private val nativeBridgePreloadScheduled = AtomicBoolean(false)
+
 internal fun preloadNativePlayerBridgeAsync() {
+    if (!nativeBridgePreloadScheduled.compareAndSet(false, true)) return
     if (DesktopHostOs.current == DesktopHostOs.MACOS ||
         DesktopHostOs.current == DesktopHostOs.WINDOWS ||
         DesktopHostOs.current == DesktopHostOs.LINUX
     ) {
-        runCatching {
-            NativePlayerBridge.preloadAsync()
+        Thread {
+            runCatching {
+                NativePlayerBridge.preloadAsync()
+            }
+        }.apply {
+            name = "nuvio-native-bridge-bootstrap"
+            isDaemon = true
+            start()
         }
     }
 }

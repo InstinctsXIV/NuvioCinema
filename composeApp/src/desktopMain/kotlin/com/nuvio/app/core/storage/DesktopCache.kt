@@ -12,10 +12,13 @@ internal object DesktopCache {
     fun installVersionedFiles(namespace: String, files: Map<String, ByteArray>): Path {
         require(files.isNotEmpty())
         val directory = versionedDirectory(namespace, files)
+        val directoryExisted = Files.isDirectory(directory)
         files.forEach { (relativePath, bytes) ->
             writeIfChanged(resolveTarget(directory, relativePath), bytes)
         }
-        pruneOldVersions(directory.parent, directory)
+        if (!directoryExisted) {
+            pruneOldVersions(directory.parent, directory)
+        }
         return directory
     }
 
@@ -25,6 +28,7 @@ internal object DesktopCache {
             namespace,
             resources.mapValues { (_, url) -> resourceStamp(url).toByteArray(Charsets.UTF_8) },
         )
+        val directoryExisted = Files.isDirectory(directory)
         resources.forEach { (relativePath, url) ->
             val target = resolveTarget(directory, relativePath)
             if (!Files.exists(target)) {
@@ -33,7 +37,9 @@ internal object DesktopCache {
                 }
             }
         }
-        pruneOldVersions(directory.parent, directory)
+        if (!directoryExisted) {
+            pruneOldVersions(directory.parent, directory)
+        }
         return directory
     }
 
@@ -93,7 +99,7 @@ internal object DesktopCache {
     }
 
     private fun writeIfChanged(target: Path, bytes: ByteArray) {
-        if (Files.exists(target) && Files.readAllBytes(target).contentEquals(bytes)) return
+        if (Files.isRegularFile(target) && Files.size(target) == bytes.size.toLong()) return
         writeAtomically(target) { pending -> Files.write(pending, bytes) }
     }
 
