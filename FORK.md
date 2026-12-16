@@ -45,7 +45,8 @@ Android audio routing and TV baseline profiles are not Windows capabilities.
 The Windows package is `NuvioCinema`, has a separate MSI upgrade identity, and
 uses `%APPDATA%/NuvioCinema` and `%LOCALAPPDATA%/NuvioCinema` for its own data.
 It does not import your existing Nuvio account, profiles or add-ons. Upstream
-in-app updates are disabled for this development fork.
+in-app updates are replaced by Nuvio Cinema's Windows in-app updater targeting
+`InstinctsXIV/NuvioCinema` GitHub Releases with SHA-256 checksum verification.
 
 Official Nuvio account login/sync uses the public client configuration published
 by https://api.nuvio.tv/.well-known/nuvio, checked into

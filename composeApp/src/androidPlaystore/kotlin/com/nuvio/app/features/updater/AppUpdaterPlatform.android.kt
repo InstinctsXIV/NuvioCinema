@@ -36,6 +36,8 @@ actual object AppUpdaterPlatform {
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
     ): Result<String> = Result.failure(IllegalStateException(getString(Res.string.updates_not_available)))
 
+    actual suspend fun verifyDownloadedUpdateChecksum(path: String, expectedSha256: String): Boolean = true
+
     actual fun getUpdateChannel(): String? = null
 
     actual fun setUpdateChannel(channel: String) = Unit

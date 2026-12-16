@@ -49,6 +49,8 @@ actual object AppUpdaterPlatform {
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
     ): Result<String> = AndroidAppUpdaterPlatform.downloadUpdateAsset(assetUrl, assetName, onProgress)
 
+    actual suspend fun verifyDownloadedUpdateChecksum(path: String, expectedSha256: String): Boolean = true
+
     actual fun canInstallDownloadedUpdate(): Boolean = AndroidAppUpdaterPlatform.canRequestPackageInstalls()
 
     actual fun openInstallPermissionSettings() {

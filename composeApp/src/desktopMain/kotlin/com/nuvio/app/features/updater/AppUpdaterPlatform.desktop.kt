@@ -17,6 +17,7 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -50,14 +51,14 @@ actual object AppUpdaterPlatform {
     // access to /app and the manifest grants no talk-name for the host Flatpak
     // service, so the update belongs to the user's store, not to this dialog.
     actual val isSupported: Boolean
-        get() = false // Development fork: never offer upstream installers over this build.
+        get() = currentOs == DesktopUpdaterOs.WINDOWS
 
     actual val releaseSource: AppUpdateReleaseSource = AppUpdateReleaseSource(
-        owner = "NuvioMedia",
-        repo = "NuvioDesktop",
+        owner = "InstinctsXIV",
+        repo = "NuvioCinema",
         channelBranch = null,
         includePrereleases = true,
-        userAgent = "NuvioDesktop",
+        userAgent = "NuvioCinema",
     )
 
     actual val assetSelector: AppUpdateAssetSelector
@@ -96,6 +97,7 @@ actual object AppUpdaterPlatform {
 
             val request = HttpRequest.newBuilder()
                 .uri(URI(assetUrl))
+                .header("User-Agent", releaseSource.userAgent)
                 .GET()
                 .build()
             val response = desktopUpdaterHttpClient.send(request, HttpResponse.BodyHandlers.ofInputStream())
@@ -139,6 +141,23 @@ actual object AppUpdaterPlatform {
     }
 
     actual fun canInstallDownloadedUpdate(): Boolean = true
+
+    actual suspend fun verifyDownloadedUpdateChecksum(path: String, expectedSha256: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val file = File(path)
+            if (!file.isFile) return@withContext false
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read <= 0) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            val actualHex = digest.digest().joinToString("") { "%02x".format(it) }
+            actualHex.equals(expectedSha256.trim(), ignoreCase = true)
+        }
 
     actual fun openInstallPermissionSettings() = Unit
 
