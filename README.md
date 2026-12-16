@@ -1,88 +1,56 @@
-<div align="center">
+# Nuvio Cinema
 
-  <img src="https://nuvio.tv/assets/nuvio-app-logo-wordmark.webp" alt="Nuvio" width="320" />
+An independent, Windows-first desktop media player built with Kotlin Multiplatform, Compose Multiplatform, native `libmpv`, and a WebView2 playback HUD.
 
-  <p>
-    A free, open-source media app for Windows, macOS, and Linux.
-    <br />
-    Bring your own sources. Nuvio turns them into a library with artwork, ratings, subtitles, and your place saved on every screen.
-  </p>
+[Releases](https://github.com/InstinctsXIV/NuvioCinema/releases) · [Features & Shortcuts](./CINEMA-FEATURES.md) · [Dual Subtitles](./DUAL_SUBTITLES.md) · [Tracking Setup](./TRACKING-SETUP.md) · [Fork Notes](./FORK.md) · [Maintenance Guide](./LONGEVITY-MAINTENANCE.md)
 
-  [Website](https://nuvio.tv) · [GitHub releases](https://github.com/NuvioMedia/NuvioDesktop/releases/latest) · [Support Nuvio](https://nuvio.tv/support)
+## Features
 
-</div>
+- **Desktop Cinema Experience & Themes:** Editorial spotlight hero, frosted desktop navigation, live-themed Windows 11 DWM titlebar and window border, and a selectable **Christmas** (Cozy & Festive) theme under **Settings → Appearance** with toggleable snowfall, warm bokeh, and fairy-light navigation accents (automatically paused during playback).
+- **Native Windows Playback Engine (`libmpv` + WebView2 HUD):** Hardware-accelerated D3D11VA decoding, RAM-aware packet caching, non-blocking async MPV bridge, dedicated STA Windows SMTC integration (hardware and headset media keys), frame stepping (`,` / `.`), A-B loop (`Shift+L`), and `F8` Playback Diagnostics.
+- **Video & Audio Panel (`Alt+V`):** Picture adjustments, three HDR-safe GLSL shaders (`Anime Enhance`, `CAS Sharpen`, `Cinema Clarity`), Audio Normalization / Night Mode, audio delay controls, and screenshot capture.
+- **Dual Subtitles:** Independent Primary and Secondary subtitle tracks with customizable styling, positioning, and timing ([DUAL_SUBTITLES.md](./DUAL_SUBTITLES.md)).
+- **Smart Skip Intro:** Intro, outro, and recap detection powered by IntroDB, TheIntroDB v2 (supporting both IMDb and TMDB catalogs), and MKV chapters.
+- **Library, Search & Stream Picker:** Persisted per-profile stream filters (`Quality`, `Audio`, `HDR`, `Codec`, `Cached only`, `Sort`), **Try next stream** error fallback, Search media-type filter chips, inline Saved Library search, and a persisted **Hide watched** toggle.
+- **Offline-Resilient Tracking Sync:** Local retry queue for Trakt and Simkl final playback updates ([TRACKING-SETUP.md](./TRACKING-SETUP.md)).
 
-## ⚠️ Alpha Software - Slow Development - Testers Only
+## Installation (Windows x64)
 
-Nuvio Desktop is currently in alpha and is intended only for testers. It is under development and is not suitable for daily use.
+1. Download the latest `NuvioCinema-Windows-x64-*.msi` installer and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/InstinctsXIV/NuvioCinema/releases).
+2. Close any running instance of Nuvio Cinema before running the MSI to upgrade in place cleanly.
 
-Expect breaking changes with every update. Features, settings, stored data, and compatibility may change or stop working without notice. Do not rely on this build as your primary media app, and report any issues you encounter during testing.
+Nuvio Cinema installs under its own application identity and stores local data in `%APPDATA%\NuvioCinema` and `%LOCALAPPDATA%\NuvioCinema`.
 
-## Get Nuvio Desktop
+## Build & Verify from Source (Windows x64)
 
-Download the latest build from [GitHub Releases](https://github.com/NuvioMedia/NuvioDesktop/releases/latest).
-
-- Windows: MSI installer
-- macOS: DMG installer
-- Linux: DEB, RPM, Flatpak, or AppImage
-
-## Build from source
-
-```bash
-git clone https://github.com/NuvioMedia/NuvioDesktop.git
-cd NuvioDesktop
-```
-
-### Run the app
-
-```bash
-./gradlew :composeApp:run
-```
-
-On Windows PowerShell:
+Prerequisites: Temurin JDK 17, Visual Studio 2022 C++ Build Tools + Windows SDK, WebView2 SDK, Node.js (for player UI tests), and Git LFS.
 
 ```powershell
-.\gradlew.bat :composeApp:run
+git clone https://github.com/InstinctsXIV/NuvioCinema.git
+cd NuvioCinema
+git lfs pull
 ```
 
-### Package the app
-
-Build a release package for the current host:
-
-```bash
-./gradlew :composeApp:packageReleaseDistributionForCurrentOS
-```
-
-For platform-specific packaging:
-
-Windows PowerShell:
+Run checks, desktop tests, and build the Windows distributable or MSI:
 
 ```powershell
-.\gradlew.bat :composeApp:packageReleaseMsi --rerun-tasks
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\test-windows-native.ps1
+node scripts/test-dual-subtitles.cjs
+node scripts/player-ui-tests/test.cjs
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-local.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-windows-local.ps1 -Tasks ':composeApp:packageMsi'
 ```
 
-macOS:
+See [LONGEVITY-MAINTENANCE.md](./LONGEVITY-MAINTENANCE.md) and [FORK.md](./FORK.md) for toolchain pins and packaging details.
 
-```bash
-./scripts/build-macos-release-dmgs.sh --package-only
-```
+## Credits & Upstream Attribution
 
-Linux:
+**Nuvio Cinema** is an independent Windows desktop fork (not an official Nuvio release) built on top of:
 
-```bash
-./gradlew :composeApp:packageReleaseDeb
-```
+- **Official Nuvio Desktop** ([NuvioMedia/NuvioDesktop](https://github.com/NuvioMedia/NuvioDesktop)) — original open-source codebase, core player architecture, and multiplatform foundation.
+- **Nuvio Arc** by **ysosrs** ([ysosrs123/NuvioTV-Fork](https://github.com/ysosrs123/NuvioTV-Fork)) — design, visual theming, and feature/UX inspiration.
 
-The shared app is built with Kotlin Multiplatform and Compose Multiplatform.
-
-## Credits & Acknowledgements
-
-**Nuvio Cinema** is an independent Windows desktop fork based on:
-
-- **Official Nuvio Desktop** ([NuvioMedia/NuvioDesktop](https://github.com/NuvioMedia/NuvioDesktop)) — upstream foundation, core player architecture, and original Nuvio project.
-- **Nuvio Arc** by **ysosrs** ([ysosrs123/NuvioTV-Fork](https://github.com/ysosrs123/NuvioTV-Fork)) — design, visual theming, and playback/UX inspiration.
-
-All upstream copyright, attributions, and GPL-3.0 licensing terms are preserved. See [FORK.md](./FORK.md) and [CINEMA-FEATURES.md](./CINEMA-FEATURES.md) for fork details.
+All upstream copyright, attributions, and GPL-3.0 licensing terms are retained.
 
 ## License
 
