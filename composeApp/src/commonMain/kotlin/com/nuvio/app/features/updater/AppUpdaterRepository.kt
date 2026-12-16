@@ -38,6 +38,24 @@ internal data class AppUpdateAssetCandidate(
     val contentType: String? = null,
 )
 
+private val sha256LinePattern = Regex("^([0-9a-fA-F]{64})\\s+\\*?(.+)$")
+
+internal fun parseSha256ForAsset(checksumFileContent: String, assetName: String): String? {
+    val targetName = assetName.trim()
+    if (targetName.isEmpty()) return null
+    for (rawLine in checksumFileContent.lineSequence()) {
+        val line = rawLine.trim()
+        if (line.isEmpty() || line.startsWith("#")) continue
+        val match = sha256LinePattern.matchEntire(line) ?: continue
+        val hash = match.groupValues[1].lowercase()
+        val fileName = match.groupValues[2].trim().removePrefix("./")
+        if (fileName.equals(targetName, ignoreCase = true)) {
+            return hash
+        }
+    }
+    return null
+}
+
 internal fun selectBestUpdateAsset(
     assets: List<AppUpdateAssetCandidate>,
     selector: AppUpdateAssetSelector,
@@ -88,6 +106,18 @@ internal object AppUpdaterRepository {
             ?: throw NoChannelReleaseException()
     }
 
+    suspend fun fetchExpectedSha256(checksumAssetUrl: String, assetName: String): String? = runCatching {
+        val response = httpRequestRaw(
+            method = "GET",
+            url = checksumAssetUrl,
+            headers = mapOf("User-Agent" to AppUpdaterPlatform.releaseSource.userAgent),
+            body = "",
+        )
+        currentCoroutineContext().ensureActive()
+        if (response.status !in 200..299) return@runCatching null
+        parseSha256ForAsset(response.body, assetName)
+    }.getOrNull()
+
     internal fun releasePath(channel: UpdateChannel): String = when (channel) {
         UpdateChannel.STABLE -> "releases/latest"
         UpdateChannel.BETA -> "releases?per_page=100"
@@ -136,6 +166,9 @@ internal object AppUpdaterRepository {
                 release.tagName?.takeIf { VersionUtils.parse(it) != null }
                     ?: release.name.orEmpty()
             }
+            val checksumAssetUrl = release.assets
+                .firstOrNull { it.name.equals("SHA256SUMS.txt", ignoreCase = true) }
+                ?.browserDownloadUrl
             AppUpdate(
                 tag = tag,
                 title = release.name?.takeIf { it.isNotBlank() } ?: tag,
@@ -144,6 +177,7 @@ internal object AppUpdaterRepository {
                 assetName = asset.name,
                 assetUrl = asset.downloadUrl,
                 assetSizeBytes = asset.size,
+                checksumAssetUrl = checksumAssetUrl,
             )
         }
     }

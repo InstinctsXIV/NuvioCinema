@@ -44,6 +44,8 @@ expect object AppUpdaterPlatform {
         onProgress: (downloadedBytes: Long, totalBytes: Long?) -> Unit,
     ): Result<String>
 
+    suspend fun verifyDownloadedUpdateChecksum(path: String, expectedSha256: String): Boolean
+
     fun canInstallDownloadedUpdate(): Boolean
 
     fun openInstallPermissionSettings()

@@ -28,6 +28,7 @@ data class AppUpdate(
     val assetName: String,
     val assetUrl: String,
     val assetSizeBytes: Long?,
+    val checksumAssetUrl: String? = null,
 )
 
 data class AppUpdaterUiState(
@@ -230,6 +231,24 @@ class AppUpdaterController internal constructor(
             currentCoroutineContext().ensureActive()
             if (channel != preferences.channel.value) return@launch
             result.onSuccess { path ->
+                val checksumUrl = update.checksumAssetUrl
+                if (checksumUrl != null) {
+                    val expectedSha256 = AppUpdaterRepository.fetchExpectedSha256(checksumUrl, update.assetName)
+                    currentCoroutineContext().ensureActive()
+                    if (expectedSha256 != null && !AppUpdaterPlatform.verifyDownloadedUpdateChecksum(path, expectedSha256)) {
+                        AppUpdaterPlatform.deleteDownloadedUpdate(path)
+                        _uiState.update { state ->
+                            state.copy(
+                                isDownloading = false,
+                                downloadProgress = null,
+                                downloadedUpdatePath = null,
+                                errorMessage = "Downloaded installer failed SHA-256 verification. Please retry.",
+                                showDialog = true,
+                            )
+                        }
+                        return@onSuccess
+                    }
+                }
                 _uiState.update { state ->
                     state.copy(
                         isDownloading = false,

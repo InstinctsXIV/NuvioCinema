@@ -92,6 +92,54 @@ class AppUpdaterRepositoryTest {
         )
     }
 
+    @Test
+    fun cinemaReleaseSelectsWindowsMsiCapturesChecksumsAndComparesCinemaRevisions() {
+        val response = """[
+            {
+                "tag_name": "v0.1.42-cinema.14",
+                "name": "Nuvio Cinema 0.1.42-cinema.14",
+                "assets": [
+                    {"name": "SHA256SUMS.txt", "browser_download_url": "https://example.com/SHA256SUMS.txt"},
+                    {"name": "NuvioCinema-Windows-x64-0.1.42-cinema.14.msi", "browser_download_url": "https://example.com/nuvio.msi"}
+                ]
+            }
+        ]"""
+
+        val update = AppUpdaterRepository.selectUpdate(
+            responseBody = response,
+            channel = UpdateChannel.ALL_RELEASES,
+            supportedAbis = emptyList(),
+            selector = AppUpdateAssetSelector(
+                fileExtensions = listOf(".msi", ".exe"),
+                preferredNameFragments = listOf("x64", "windows", "win"),
+            ),
+        )
+
+        assertEquals("v0.1.42-cinema.14", update?.tag)
+        assertEquals("NuvioCinema-Windows-x64-0.1.42-cinema.14.msi", update?.assetName)
+        assertEquals("https://example.com/SHA256SUMS.txt", update?.checksumAssetUrl)
+        assertEquals(true, VersionUtils.isRemoteNewerLegacy("v0.1.42-cinema.14", "0.1.42-cinema.13"))
+        assertEquals(false, VersionUtils.isRemoteNewerLegacy("v0.1.42-cinema.13", "0.1.42-cinema.13"))
+        assertEquals(false, VersionUtils.isRemoteNewerLegacy("v0.1.42-cinema.12", "0.1.42-cinema.13"))
+    }
+
+    @Test
+    fun parseSha256ForAssetHandlesStandardAndStarredLines() {
+        val checksums = """
+            # Release checksums
+            9f23c65ca90603da299586763212ec1ab4a0d040c92442cc76801797e3baa1a6 *./NuvioCinema-Windows-x64-0.1.42-cinema.13.msi
+            19e15e0af7ee8c78a8b57ed668246375f82471f7a1f47eba05d265950d9a9fd0  README.md
+            not-a-valid-hash  broken.msi
+        """.trimIndent()
+
+        assertEquals(
+            "9f23c65ca90603da299586763212ec1ab4a0d040c92442cc76801797e3baa1a6",
+            parseSha256ForAsset(checksums, "NuvioCinema-Windows-x64-0.1.42-cinema.13.msi"),
+        )
+        assertNull(parseSha256ForAsset(checksums, "broken.msi"))
+        assertNull(parseSha256ForAsset(checksums, "missing.msi"))
+    }
+
     private fun select(response: String, channel: UpdateChannel): AppUpdate? =
         AppUpdaterRepository.selectUpdate(response, channel, listOf("arm64-v8a"))
 }
