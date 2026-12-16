@@ -1,18 +1,28 @@
 # Nuvio Cinema
 
-An independent, Windows-first desktop media player built with Kotlin Multiplatform, Compose Multiplatform, native `libmpv`, and a WebView2 playback HUD.
+An independent, Windows-first desktop media player built around **native dual subtitles** and **smooth, low-overhead playback performance** — powered by Kotlin Multiplatform, Compose Multiplatform, native `libmpv`, and a WebView2 playback HUD.
 
 [Releases](https://github.com/InstinctsXIV/NuvioCinema/releases) · [Features & Shortcuts](./CINEMA-FEATURES.md) · [Dual Subtitles](./DUAL_SUBTITLES.md) · [Tracking Setup](./TRACKING-SETUP.md) · [Fork Notes](./FORK.md) · [Maintenance Guide](./LONGEVITY-MAINTENANCE.md)
 
-## Features
+## Core Strengths
 
-- **Desktop Cinema Experience & Themes:** Editorial spotlight hero, frosted desktop navigation, live-themed Windows 11 DWM titlebar and window border, and a selectable **Christmas** (Cozy & Festive) theme under **Settings → Appearance** with toggleable snowfall, warm bokeh, and fairy-light navigation accents (automatically paused during playback).
-- **Native Windows Playback Engine (`libmpv` + WebView2 HUD):** Hardware-accelerated D3D11VA decoding, RAM-aware packet caching, non-blocking async MPV bridge, dedicated STA Windows SMTC integration (hardware and headset media keys), frame stepping (`,` / `.`), A-B loop (`Shift+L`), and `F8` Playback Diagnostics.
+### Native Dual Subtitles
+- Simultaneous Primary and Secondary subtitle rendering powered directly by `libmpv` (`sid` + `secondary-sid`).
+- Mix any embedded text track, fetched add-on subtitle, or local SRT/VTT/ASS file on the Secondary track without interrupting Primary playback.
+- Independent ±60 s timing offset (100 ms steps), Top / Center / Above Primary positioning presets, and persistent font, color, outline, shadow, and background styling with safe plain-text rendering ([DUAL_SUBTITLES.md](./DUAL_SUBTITLES.md)).
+
+### Windows Desktop Performance
+- **Hardware-Accelerated Decode & RAM-Aware Buffering:** D3D11VA hardware decoding with a `libmpv` packet cache sized dynamically from total and available system RAM (up to 576 MiB combined, scaled down safely on lower-RAM or busy systems).
+- **Responsive, Lock-Free UI & Startup:** Asynchronous MPV command queue and isolated STA Windows SMTC thread keep the AWT EDT and WebView2 UI thread unblocked across playback start, seeking, and track switches.
+- **Lean Rendering & Scraping:** Posters decode at display size instead of oversized 1536 px bitmaps, QuickJS add-ons run on 4 isolated thread-confined worker lanes, and visual effects pause automatically during playback.
+
+## Additional Features
+
 - **Video & Audio Panel (`Alt+V`):** Picture adjustments, three HDR-safe GLSL shaders (`Anime Enhance`, `CAS Sharpen`, `Cinema Clarity`), Audio Normalization / Night Mode, audio delay controls, and screenshot capture.
-- **Dual Subtitles:** Independent Primary and Secondary subtitle tracks with customizable styling, positioning, and timing ([DUAL_SUBTITLES.md](./DUAL_SUBTITLES.md)).
-- **Smart Skip Intro:** Intro, outro, and recap detection powered by IntroDB, TheIntroDB v2 (supporting both IMDb and TMDB catalogs), and MKV chapters.
+- **Smart Skip Intro:** Intro, outro, and recap detection powered by IntroDB, TheIntroDB v2 (supporting both IMDb and TMDB catalogs), and MKV chapters, plus `F8` Playback Diagnostics.
+- **Desktop Cinema UI & Themes:** Editorial spotlight hero, frosted desktop navigation, live-themed Windows 11 DWM titlebar and window border, and a selectable **Christmas** (Cozy & Festive) theme under **Settings → Appearance** with toggleable snowfall and fairy-light nav accents.
 - **Library, Search & Stream Picker:** Persisted per-profile stream filters (`Quality`, `Audio`, `HDR`, `Codec`, `Cached only`, `Sort`), **Try next stream** error fallback, Search media-type filter chips, inline Saved Library search, and a persisted **Hide watched** toggle.
-- **Offline-Resilient Tracking Sync:** Local retry queue for Trakt and Simkl final playback updates ([TRACKING-SETUP.md](./TRACKING-SETUP.md)).
+- **Offline-Resilient Tracking Sync:** Local retry queue for Trakt and Simkl final playback updates ([TRACKING-SETUP.md](./TRACKING-SETUP.md)), plus hardware/headset media key control via Windows SMTC.
 
 ## Installation (Windows x64)
 
