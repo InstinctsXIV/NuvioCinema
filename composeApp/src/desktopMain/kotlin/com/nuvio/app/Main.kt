@@ -33,7 +33,7 @@ import com.nuvio.app.features.player.desktop.DesktopWindowGeometry
 import com.nuvio.app.features.player.desktop.DesktopWindowModeStorage
 import com.nuvio.app.features.player.desktop.NativePlayerBridge
 import com.nuvio.app.features.player.desktop.validateDesktopWindowGeometry
-import com.nuvio.app.features.player.desktop.applyNativeDesktopWindowChrome
+import com.nuvio.app.features.player.desktop.applyNativeDesktopWindowChromeAsync
 import com.nuvio.app.features.player.desktop.configureMacosWindowBeforePeer
 import com.nuvio.app.features.player.desktop.installDesktopAppFullscreenShortcuts
 import com.nuvio.app.features.player.desktop.preloadNativePlayerBridgeAsync
@@ -65,20 +65,16 @@ fun main(args: Array<String>) {
         runCatching { NativePlayerBridge.initGtkEarly() }
     }
     applyDesktopRendererPreference()
-    SentryInitializer.start()
-    configureDesktopQuickJsLibrary()
     configureDesktopChrome()
     configureLinuxSwingGlobalsBeforeAwt()
     installDesktopOpenUriHandler()
     handleDesktopLaunchArgs(args)
-    preloadNativePlayerBridgeAsync()
-    // Load cached profile data synchronously so the profile color is available
-    // on the very first Compose frame (matching Android's SharedPreferences behavior).
+    // Load cached profile & theme data synchronously so colors and window chrome
+    // are available on the very first Compose frame.
     ProfileRepository.loadCachedProfiles()
     ThemeSettingsRepository.ensureLoaded()
     AppIconRepository.ensureLoaded()
-    AutoSyncPreferencesDesktop.initialize()
-    DiscordPresenceManager.start()
+    launchDesktopBackgroundStartup()
 
     application {
         val appIconState by AppIconRepository.state.collectAsState()
@@ -211,15 +207,18 @@ fun main(args: Array<String>) {
             LaunchedEffect(window, appIconState.selected) {
                 val backgroundSuffix = "-transparent"
                 val iconPath = "icons/app-icon-${appIconState.selected.key}$backgroundSuffix.png"
-                Thread.currentThread().contextClassLoader.getResourceAsStream(iconPath)?.use { stream ->
-                    ImageIO.read(stream)?.let { image ->
-                        window.iconImages = listOf(image)
+                val image = withContext(Dispatchers.IO) {
+                    Thread.currentThread().contextClassLoader.getResourceAsStream(iconPath)?.use { stream ->
+                        ImageIO.read(stream)
                     }
+                }
+                if (image != null) {
+                    window.iconImages = listOf(image)
                 }
             }
 
             LaunchedEffect(window, chromeColors) {
-                applyNativeDesktopWindowChrome(window, chromeColors)
+                applyNativeDesktopWindowChromeAsync(window, chromeColors)
             }
             LaunchedEffect(window) {
                 installLinuxExtendedMouseButtons()
@@ -292,6 +291,20 @@ fun main(args: Array<String>) {
                 }
             }
         }
+    }
+}
+
+private fun launchDesktopBackgroundStartup() {
+    Thread {
+        runCatching { SentryInitializer.start() }
+        runCatching { configureDesktopQuickJsLibrary() }
+        runCatching { AutoSyncPreferencesDesktop.initialize() }
+        runCatching { DiscordPresenceManager.start() }
+        preloadNativePlayerBridgeAsync()
+    }.apply {
+        name = "nuvio-desktop-startup"
+        isDaemon = true
+        start()
     }
 }
 
