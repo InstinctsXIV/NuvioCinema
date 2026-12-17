@@ -836,6 +836,35 @@ class NativePlayerControllerTeardownTest {
         assertEquals(1, failures.get())
         assertEquals(0, completions.get())
     }
+
+    @Test
+    fun requestKeyboardFocusDispatchesNativeFocusOnEdtOnWindows() {
+        val nativeFocusHandles = Collections.synchronizedList(mutableListOf<Long>())
+        val focusCalled = CountDownLatch(1)
+        val controller = NativePlayerController(
+            host = NativePlayerHost(),
+            nativeCreate = failNativeCreate,
+            nativeDispose = {},
+            isHostDisplayable = { true },
+            nativeRequestFocus = { handle ->
+                assertTrue(SwingUtilities.isEventDispatchThread())
+                nativeFocusHandles += handle
+                focusCalled.countDown()
+            },
+            hostOs = { DesktopHostOs.WINDOWS },
+        )
+
+        // Ignored while no native handle is attached.
+        controller.requestKeyboardFocus()
+        SwingUtilities.invokeAndWait {}
+        assertTrue(nativeFocusHandles.isEmpty())
+
+        // Once attached, Windows focus forwarding delegates to native focus on EDT.
+        controller.setNativeHandleForTest(42L)
+        controller.requestKeyboardFocus()
+        assertTrue(focusCalled.await(2, TimeUnit.SECONDS))
+        assertEquals(listOf(42L), nativeFocusHandles.toList())
+    }
 }
 
 private fun NativePlayerController.pendingSourceForTest(): Any? =

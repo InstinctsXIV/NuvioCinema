@@ -69,6 +69,8 @@ internal class NativePlayerController(
     private val createWaitTimeoutMs: Long = 5_000L,
     private val releaseTimeoutMs: Long = 10_000L,
     private val onCreateWaitCompleted: () -> Unit = {},
+    private val nativeRequestFocus: (Long) -> Unit = NativePlayerBridge::requestFocus,
+    private val hostOs: () -> DesktopHostOs = { DesktopHostOs.current },
 ) : PlayerEngineController {
     private companion object {
         val json = Json { ignoreUnknownKeys = true }
@@ -434,13 +436,27 @@ internal class NativePlayerController(
     // the host is inside a window (the ancestor does not exist before first paint).
     fun installWindowFocusForwarding(): (() -> Unit)? {
         val window = SwingUtilities.getWindowAncestor(host) ?: return null
+        val windowsFocusTimer = if (hostOs() == DesktopHostOs.WINDOWS) {
+            javax.swing.Timer(60) { requestKeyboardFocus() }.apply {
+                isRepeats = false
+            }
+        } else {
+            null
+        }
         val listener = object : WindowAdapter() {
             override fun windowGainedFocus(event: WindowEvent) {
-                requestKeyboardFocus()
+                if (windowsFocusTimer != null) {
+                    windowsFocusTimer.restart()
+                } else {
+                    requestKeyboardFocus()
+                }
             }
         }
         window.addWindowFocusListener(listener)
-        return { window.removeWindowFocusListener(listener) }
+        return {
+            windowsFocusTimer?.stop()
+            window.removeWindowFocusListener(listener)
+        }
     }
 
     @Synchronized
@@ -513,13 +529,17 @@ internal class NativePlayerController(
         SwingUtilities.invokeLater {
             val current = handle.takeIf { it != 0L } ?: return@invokeLater
             if (DesktopPlayerPictureInPicture.isEnabled) {
-                DesktopPlayerPictureInPicture.pipWindow?.videoHolderPanel?.requestFocusInWindow()
-                NativePlayerBridge.requestFocus(current)
+                if (hostOs() != DesktopHostOs.WINDOWS) {
+                    DesktopPlayerPictureInPicture.pipWindow?.videoHolderPanel?.requestFocusInWindow()
+                }
+                nativeRequestFocus(current)
                 return@invokeLater
             }
             if (!isHostDisplayable()) return@invokeLater
-            host.requestFocusInWindow()
-            NativePlayerBridge.requestFocus(current)
+            if (hostOs() != DesktopHostOs.WINDOWS) {
+                host.requestFocusInWindow()
+            }
+            nativeRequestFocus(current)
         }
     }
 
