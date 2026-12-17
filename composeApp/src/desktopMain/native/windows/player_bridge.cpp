@@ -76,6 +76,7 @@ HMODULE gModule = nullptr;
 constexpr UINT WM_NUVIO_TASK = WM_APP + 0x4E50;
 constexpr UINT WM_NUVIO_SMTC_TASK = WM_APP + 0x4E51;
 constexpr UINT WM_NUVIO_SMTC_QUIT = WM_APP + 0x4E52;
+constexpr UINT WM_NUVIO_WARMUP_QUIT = WM_APP + 0x4E53;
 constexpr UINT_PTR NUVIO_TIMER_ID = 0x4E50;
 
 // Caps on waiting for the player's own UI thread during teardown. Exceeding these means that
@@ -87,6 +88,7 @@ constexpr double kMaxVolumePercent = 200.0;
 const wchar_t *kMessageWindowClass = L"NuvioPlayerBridgeMessageWindow";
 const wchar_t *kContainerWindowClass = L"NuvioPlayerBridgeContainerWindow";
 const wchar_t *kSmtcWindowClass = L"NuvioPlayerBridgeSmtcWindow";
+const wchar_t *kWarmupWindowClass = L"NuvioPlayerBridgeWarmupWindow";
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmwaUseImmersiveDarkModeLegacy = 19;
 constexpr DWORD kDwmwaWindowCornerPreference = 33;
@@ -392,7 +394,7 @@ void setBorderlessFullscreen(HWND hwnd, bool fullscreen, int x, int y, int width
 
         SendMessageW(hwnd, WM_SETREDRAW, TRUE, 0);
         reapplyDwmWindowChrome(hwnd);
-        RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         return;
     }
 
@@ -424,7 +426,7 @@ void setBorderlessFullscreen(HWND hwnd, bool fullscreen, int x, int y, int width
     // Re-adding the caption re-exposes a default (white) title bar; restore the dark chrome and
     // force a non-client redraw before the placement change so it never flashes through.
     reapplyDwmWindowChrome(hwnd);
-    RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE | RDW_UPDATENOW);
+    RedrawWindow(hwnd, nullptr, nullptr, RDW_FRAME | RDW_INVALIDATE);
 
     state.placement.length = sizeof(WINDOWPLACEMENT);
     const bool restoreMaximized = state.placement.showCmd == SW_SHOWMAXIMIZED;
@@ -655,6 +657,7 @@ class WindowsMpvWebPlayer;
 LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK containerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 LRESULT CALLBACK smtcWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
+LRESULT CALLBACK warmupWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
 void registerWindowClasses() {
     static std::once_flag once;
@@ -681,16 +684,60 @@ void registerWindowClasses() {
         smtcClass.hInstance = gModule;
         smtcClass.lpszClassName = kSmtcWindowClass;
         RegisterClassExW(&smtcClass);
+
+        WNDCLASSEXW warmupClass = {};
+        warmupClass.cbSize = sizeof(warmupClass);
+        warmupClass.lpfnWndProc = warmupWindowProc;
+        warmupClass.hInstance = gModule;
+        warmupClass.lpszClassName = kWarmupWindowClass;
+        RegisterClassExW(&warmupClass);
     });
+}
+
+bool joinOrDetachThread(std::thread &thread, UINT timeoutMs) {
+    if (!thread.joinable()) return true;
+    auto owned = std::make_shared<std::thread>(std::move(thread));
+    auto finished = std::make_shared<std::atomic_bool>(false);
+    std::thread waiter([owned, finished]() {
+        owned->join();
+        finished->store(true);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!finished->load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (finished->load()) {
+        waiter.join();
+        return true;
+    }
+    waiter.detach();
+    return false;
 }
 
 std::mutex gWebView2WarmupMutex;
 std::condition_variable gWebView2WarmupCv;
 std::thread gWebView2WarmupThread;
 DWORD gWebView2WarmupThreadId = 0;
+std::atomic<HWND> gWebView2WarmupHwnd{nullptr};
+std::atomic_bool gPlayerEverCreated{false};
+std::atomic_bool gWebView2WarmupCancel{false};
 bool gWebView2WarmupStarted = false;
 bool gWebView2WarmupReady = false;
 bool gWebView2WarmupSucceeded = false;
+
+LRESULT CALLBACK warmupWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
+    switch (message) {
+        case WM_NUVIO_WARMUP_QUIT:
+            DestroyWindow(hwnd);
+            PostQuitMessage(0);
+            return 0;
+        case WM_NCDESTROY:
+            gWebView2WarmupHwnd.store(nullptr);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+    }
+}
 
 void notifyWebView2WarmupReady(bool succeeded) {
     {
@@ -704,8 +751,25 @@ void notifyWebView2WarmupReady(bool succeeded) {
 }
 
 void runWebView2WarmupThread(std::string controlsUrl) {
+    registerWindowClasses();
     MSG queueProbe = {};
     PeekMessageW(&queueProbe, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+
+    HWND warmupHwnd = CreateWindowExW(
+        0,
+        kWarmupWindowClass,
+        L"",
+        0,
+        0,
+        0,
+        0,
+        0,
+        HWND_MESSAGE,
+        nullptr,
+        gModule,
+        nullptr
+    );
+    gWebView2WarmupHwnd.store(warmupHwnd);
 
     {
         std::lock_guard<std::mutex> lock(gWebView2WarmupMutex);
@@ -726,103 +790,106 @@ void runWebView2WarmupThread(std::string controlsUrl) {
 
     bool didOleInitialize = false;
     try {
-        HRESULT oleResult = OleInitialize(nullptr);
-        didOleInitialize = SUCCEEDED(oleResult);
-        if (FAILED(oleResult)) {
-            notifyWebView2WarmupReady(false);
-            return;
-        }
-
-        std::wstring userDataDir = webViewUserDataDirectory();
-        HRESULT envCallResult = CreateCoreWebView2EnvironmentWithOptions(
-            nullptr,
-            userDataDir.c_str(),
-            nullptr,
-            Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-                [state](HRESULT envResult, ICoreWebView2Environment *createdEnvironment) -> HRESULT {
-                    if (FAILED(envResult) || !createdEnvironment) {
-                        notifyWebView2WarmupReady(false);
-                        PostQuitMessage(0);
-                        return S_OK;
-                    }
-
-                    state->environment = createdEnvironment;
-                    HRESULT controllerCallResult = createdEnvironment->CreateCoreWebView2Controller(
-                        HWND_MESSAGE,
-                        Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                            [state](HRESULT controllerResult, ICoreWebView2Controller *createdController) -> HRESULT {
-                                if (FAILED(controllerResult) || !createdController) {
-                                    notifyWebView2WarmupReady(false);
-                                    PostQuitMessage(0);
-                                    return S_OK;
-                                }
-
-                                state->controller = createdController;
-                                state->controller->put_IsVisible(FALSE);
-                                createdController->get_CoreWebView2(&state->webView);
-                                if (!state->webView) {
-                                    notifyWebView2WarmupReady(false);
-                                    PostQuitMessage(0);
-                                    return S_OK;
-                                }
-
-                                state->webView->add_WebMessageReceived(
-                                    Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                        [](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
-                                            if (!args) return S_OK;
-                                            PWSTR messageJson = nullptr;
-                                            if (SUCCEEDED(args->get_WebMessageAsJson(&messageJson)) && messageJson) {
-                                                std::wstring message(messageJson);
-                                                CoTaskMemFree(messageJson);
-                                                if (message.find(L"controlsReady") != std::wstring::npos) {
-                                                    notifyWebView2WarmupReady(true);
-                                                }
-                                            }
-                                            return S_OK;
-                                        }
-                                    ).Get(),
-                                    &state->messageToken
-                                );
-
-                                state->webView->add_NavigationCompleted(
-                                    Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                                        [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
-                                            BOOL navigationSucceeded = FALSE;
-                                            if (args) {
-                                                args->get_IsSuccess(&navigationSucceeded);
-                                            }
-                                            notifyWebView2WarmupReady(navigationSucceeded == TRUE);
-                                            return S_OK;
-                                        }
-                                    ).Get(),
-                                    &state->navigationToken
-                                );
-
-                                std::wstring url = toWide(state->controlsUrl);
-                                HRESULT navigateResult = state->webView->Navigate(url.c_str());
-                                if (FAILED(navigateResult)) {
-                                    notifyWebView2WarmupReady(false);
-                                    PostQuitMessage(0);
-                                }
-                                return S_OK;
-                            }
-                        ).Get()
-                    );
-                    if (FAILED(controllerCallResult)) {
-                        notifyWebView2WarmupReady(false);
-                        PostQuitMessage(0);
-                    }
-                    return S_OK;
-                }
-            ).Get()
-        );
-        if (FAILED(envCallResult)) {
+        if (gWebView2WarmupCancel.load()) {
             notifyWebView2WarmupReady(false);
         } else {
-            MSG msg = {};
-            while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            HRESULT oleResult = OleInitialize(nullptr);
+            didOleInitialize = SUCCEEDED(oleResult);
+            if (FAILED(oleResult)) {
+                notifyWebView2WarmupReady(false);
+            } else {
+                std::wstring userDataDir = webViewUserDataDirectory();
+                HRESULT envCallResult = CreateCoreWebView2EnvironmentWithOptions(
+                    nullptr,
+                    userDataDir.c_str(),
+                    nullptr,
+                    Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
+                        [state](HRESULT envResult, ICoreWebView2Environment *createdEnvironment) -> HRESULT {
+                            if (gWebView2WarmupCancel.load() || FAILED(envResult) || !createdEnvironment) {
+                                notifyWebView2WarmupReady(false);
+                                PostQuitMessage(0);
+                                return S_OK;
+                            }
+
+                            state->environment = createdEnvironment;
+                            HRESULT controllerCallResult = createdEnvironment->CreateCoreWebView2Controller(
+                                HWND_MESSAGE,
+                                Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
+                                    [state](HRESULT controllerResult, ICoreWebView2Controller *createdController) -> HRESULT {
+                                        if (gWebView2WarmupCancel.load() || FAILED(controllerResult) || !createdController) {
+                                            notifyWebView2WarmupReady(false);
+                                            PostQuitMessage(0);
+                                            return S_OK;
+                                        }
+
+                                        state->controller = createdController;
+                                        state->controller->put_IsVisible(FALSE);
+                                        createdController->get_CoreWebView2(&state->webView);
+                                        if (!state->webView) {
+                                            notifyWebView2WarmupReady(false);
+                                            PostQuitMessage(0);
+                                            return S_OK;
+                                        }
+
+                                        state->webView->add_WebMessageReceived(
+                                            Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                                [](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
+                                                    if (!args) return S_OK;
+                                                    PWSTR messageJson = nullptr;
+                                                    if (SUCCEEDED(args->get_WebMessageAsJson(&messageJson)) && messageJson) {
+                                                        std::wstring message(messageJson);
+                                                        CoTaskMemFree(messageJson);
+                                                        if (message.find(L"controlsReady") != std::wstring::npos) {
+                                                            notifyWebView2WarmupReady(true);
+                                                        }
+                                                    }
+                                                    return S_OK;
+                                                }
+                                            ).Get(),
+                                            &state->messageToken
+                                        );
+
+                                        state->webView->add_NavigationCompleted(
+                                            Callback<ICoreWebView2NavigationCompletedEventHandler>(
+                                                [](ICoreWebView2 *, ICoreWebView2NavigationCompletedEventArgs *args) -> HRESULT {
+                                                    BOOL navigationSucceeded = FALSE;
+                                                    if (args) {
+                                                        args->get_IsSuccess(&navigationSucceeded);
+                                                    }
+                                                    notifyWebView2WarmupReady(navigationSucceeded == TRUE);
+                                                    return S_OK;
+                                                }
+                                            ).Get(),
+                                            &state->navigationToken
+                                        );
+
+                                        std::wstring url = toWide(state->controlsUrl);
+                                        HRESULT navigateResult = state->webView->Navigate(url.c_str());
+                                        if (FAILED(navigateResult)) {
+                                            notifyWebView2WarmupReady(false);
+                                            PostQuitMessage(0);
+                                        }
+                                        return S_OK;
+                                    }
+                                ).Get()
+                            );
+                            if (FAILED(controllerCallResult)) {
+                                notifyWebView2WarmupReady(false);
+                                PostQuitMessage(0);
+                            }
+                            return S_OK;
+                        }
+                    ).Get()
+                );
+                if (FAILED(envCallResult)) {
+                    notifyWebView2WarmupReady(false);
+                } else {
+                    MSG msg = {};
+                    while (!gWebView2WarmupCancel.load() && GetMessageW(&msg, nullptr, 0, 0) > 0) {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
             }
         }
     } catch (...) {
@@ -841,15 +908,26 @@ void runWebView2WarmupThread(std::string controlsUrl) {
     }
     state->webView.Reset();
     state->environment.Reset();
+    if (warmupHwnd && IsWindow(warmupHwnd)) {
+        DestroyWindow(warmupHwnd);
+    }
+    gWebView2WarmupHwnd.store(nullptr);
     if (didOleInitialize) {
         OleUninitialize();
     }
 }
 
 bool startWebView2Warmup(const std::string &controlsUrl) {
+    if (gPlayerEverCreated.load()) {
+        return false;
+    }
     {
         std::lock_guard<std::mutex> lock(gWebView2WarmupMutex);
+        if (gPlayerEverCreated.load()) {
+            return false;
+        }
         if (!gWebView2WarmupStarted) {
+            gWebView2WarmupCancel.store(false);
             gWebView2WarmupStarted = true;
             gWebView2WarmupReady = false;
             gWebView2WarmupSucceeded = false;
@@ -861,13 +939,14 @@ bool startWebView2Warmup(const std::string &controlsUrl) {
     bool completed = gWebView2WarmupCv.wait_for(
         waitLock,
         std::chrono::seconds(5),
-        []() { return gWebView2WarmupReady; }
+        []() { return gWebView2WarmupReady || gWebView2WarmupCancel.load(); }
     );
-    if (!completed) return false;
+    if (!completed || gWebView2WarmupCancel.load()) return false;
     return gWebView2WarmupSucceeded;
 }
 
 void stopWebView2Warmup() {
+    gWebView2WarmupCancel.store(true);
     std::thread threadToJoin;
     DWORD threadId = 0;
     {
@@ -876,12 +955,15 @@ void stopWebView2Warmup() {
         gWebView2WarmupCv.wait_for(
             lock,
             std::chrono::seconds(1),
-            []() { return gWebView2WarmupThreadId != 0; }
+            []() { return gWebView2WarmupThreadId != 0 || gWebView2WarmupHwnd.load() != nullptr; }
         );
         threadId = gWebView2WarmupThreadId;
     }
 
-    if (threadId != 0) {
+    HWND warmupWindow = gWebView2WarmupHwnd.load();
+    if (warmupWindow && IsWindow(warmupWindow)) {
+        PostMessageW(warmupWindow, WM_NUVIO_WARMUP_QUIT, 0, 0);
+    } else if (threadId != 0) {
         PostThreadMessageW(threadId, WM_QUIT, 0, 0);
     }
 
@@ -892,7 +974,7 @@ void stopWebView2Warmup() {
         }
     }
     if (threadToJoin.joinable()) {
-        threadToJoin.join();
+        joinOrDetachThread(threadToJoin, kShutdownJoinTimeoutMs);
     }
 
     {
@@ -902,6 +984,8 @@ void stopWebView2Warmup() {
         gWebView2WarmupSucceeded = false;
         gWebView2WarmupThreadId = 0;
     }
+    gWebView2WarmupHwnd.store(nullptr);
+    gWebView2WarmupCv.notify_all();
 }
 
 class WindowsMpvWebPlayer : public std::enable_shared_from_this<WindowsMpvWebPlayer> {
@@ -948,17 +1032,28 @@ public:
         }
 
         hostHwnd = host;
+        gPlayerEverCreated.store(true);
+        stopWebView2Warmup();
 
         auto initState = std::make_shared<InitializationState>();
         auto self = shared_from_this();
         uiThread = std::thread(
-            [self, sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, initState]() {
-                self->runNativeUiThread(sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled, initState);
+            [self, controlsUrl, initState]() {
+                self->runNativeUiThread(controlsUrl, initState);
             }
         );
 
         std::unique_lock<std::mutex> lock(initState->mutex);
-        initState->cv.wait(lock, [&]() { return initState->complete; });
+        const bool initialized = initState->cv.wait_for(
+            lock,
+            std::chrono::seconds(10),
+            [&]() { return initState->complete; }
+        );
+        if (!initialized) {
+            lock.unlock();
+            shutdown();
+            throw std::runtime_error("Timed out waiting for Windows native player UI thread initialization.");
+        }
         if (!initState->failure.empty()) {
             lock.unlock();
             if (uiThread.joinable()) {
@@ -967,6 +1062,17 @@ public:
             throw std::runtime_error(initState->failure);
         }
         lock.unlock();
+
+        // Start mpv on the create worker (off both AWT EDT and the native UI STA pump) once
+        // containerHwnd exists and uiThread is already pumping GetMessageW.
+        startMpv(
+            sourceUrl,
+            headerLines,
+            playWhenReady,
+            initialPositionMs,
+            decoderPriority,
+            nvidiaRtxSuperResolutionEnabled
+        );
 
         // Start SMTC on its own dedicated STA thread + hidden top-level WS_POPUP window so
         // ISystemMediaTransportControlsInterop::GetForWindow never touches AWT/WebView2 HWNDs.
@@ -979,23 +1085,7 @@ public:
     // Waits a bounded time for a thread to finish, then gives up and detaches it. Shutdown must
     // always complete: a thread that never returns must not strand the player's windows alive.
     static bool joinOrDetach(std::thread &thread) {
-        if (!thread.joinable()) return true;
-        auto owned = std::make_shared<std::thread>(std::move(thread));
-        auto finished = std::make_shared<std::atomic_bool>(false);
-        std::thread waiter([owned, finished]() {
-            owned->join();
-            finished->store(true);
-        });
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(kShutdownJoinTimeoutMs);
-        while (!finished->load() && std::chrono::steady_clock::now() < deadline) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        }
-        if (finished->load()) {
-            waiter.join();
-            return true;
-        }
-        waiter.detach();
-        return false;
+        return joinOrDetachThread(thread, kShutdownJoinTimeoutMs);
     }
 
     void shutdown() {
@@ -1174,7 +1264,7 @@ public:
         if (shuttingDown.load() || width <= 0 || height <= 0) return;
         if (hostHwnd && IsWindow(hostHwnd)) {
             SetWindowPos(hostHwnd, nullptr, 0, 0, width, height,
-                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS);
         }
         if (containerHwnd && IsWindow(containerHwnd)) {
             SetWindowPos(containerHwnd, nullptr, 0, 0, width, height,
@@ -1213,8 +1303,11 @@ public:
             style &= ~WS_POPUP;
             SetWindowLongPtrW(self->containerHwnd, GWL_STYLE, style);
             self->layoutNativeSubviews(/*force=*/true);
-            ShowWindow(self->containerHwnd, SW_SHOW);
-            self->focusNativeControls();
+            SetWindowPos(
+                self->containerHwnd, nullptr, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS
+            );
+            self->requestFocus();
         });
     }
 
@@ -2280,18 +2373,12 @@ private:
     friend LRESULT CALLBACK smtcWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam);
 
     void runNativeUiThread(
-        std::string sourceUrl,
-        std::vector<std::string> headerLines,
-        bool playWhenReady,
-        long long initialPositionMs,
         std::string controlsUrl,
-        int decoderPriority,
-        bool nvidiaRtxSuperResolutionEnabled,
         std::shared_ptr<InitializationState> initState
     ) {
         std::string failure;
         try {
-            initializeOnNativeUiThread(sourceUrl, headerLines, playWhenReady, initialPositionMs, controlsUrl, decoderPriority, nvidiaRtxSuperResolutionEnabled);
+            initializeOnNativeUiThread(controlsUrl);
         } catch (const std::exception &error) {
             failure = error.what();
             cleanupUiResources();
@@ -2308,22 +2395,29 @@ private:
             return;
         }
 
+        JavaVM *vm = javaVm;
+        bool attachedJvm = false;
+        if (vm) {
+            JNIEnv *env = nullptr;
+            if (vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+                if (vm->AttachCurrentThreadAsDaemon((void **)&env, nullptr) == JNI_OK) {
+                    attachedJvm = true;
+                }
+            }
+        }
+
         MSG msg = {};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        if (attachedJvm && vm) {
+            vm->DetachCurrentThread();
+        }
     }
 
-    void initializeOnNativeUiThread(
-        const std::string &sourceUrl,
-        const std::vector<std::string> &headerLines,
-        bool playWhenReady,
-        long long initialPositionMs,
-        const std::string &controlsUrl,
-        int decoderPriority,
-        bool nvidiaRtxSuperResolutionEnabled
-    ) {
+    void initializeOnNativeUiThread(const std::string &controlsUrl) {
         registerWindowClasses();
         uiThreadId = GetCurrentThreadId();
         controlsBaseDir = controlsDirectoryFromUrl(controlsUrl);
@@ -2374,12 +2468,21 @@ private:
             throw std::runtime_error("Unable to create native player container window.");
         }
 
-        startWebView(controlsUrl);
-        startMpv(sourceUrl, headerLines, playWhenReady, initialPositionMs, decoderPriority, nvidiaRtxSuperResolutionEnabled);
-        layoutNativeSubviews(/*force=*/true);
         if (!SetTimer(messageHwnd, NUVIO_TIMER_ID, 500, nullptr)) {
             throw std::runtime_error("Unable to start native player timer.");
         }
+
+        auto weakSelf = weak_from_this();
+        postUiTask([weakSelf, controlsUrl]() {
+            auto self = weakSelf.lock();
+            if (!self || self->shuttingDown.load()) return;
+            self->layoutNativeSubviews(/*force=*/true);
+            try {
+                self->startWebView(controlsUrl);
+            } catch (const std::exception &error) {
+                std::fprintf(stderr, "[NuvioCinema] startWebView failed: %s\n", error.what());
+            }
+        });
     }
 
     void processSmtcTasks() {
@@ -2812,7 +2915,7 @@ private:
                                     controllerSelf->layoutNativeSubviews(/*force=*/true);
                                     std::wstring url = toWide(controlsUrl);
                                     controllerSelf->webView->Navigate(url.c_str());
-                                    createdController->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+                                    controllerSelf->requestFocus();
                                 }
                                 return S_OK;
                             }
@@ -2921,7 +3024,7 @@ private:
                 setMpvOptionStringLocked("gpu-shader-cache-dir", shaderCacheDirectory.c_str());
             }
 
-            int64_t wid = (int64_t)(intptr_t)containerHwnd;
+            int64_t wid = (int64_t)(uint32_t)(uintptr_t)containerHwnd;
             int widResult = api.setOption(mpv, "wid", MPV_FORMAT_INT64, &wid);
             if (widResult < 0) {
                 throw std::runtime_error(std::string("mpv wid option failed: ") + api.errorText(widResult));
@@ -3008,12 +3111,12 @@ private:
         lastLayoutHeight = height;
         lastLayoutHasController = hasController;
         if (containerHwnd) {
-            if (!hasInitialContainerLayout || force) {
+            if (!hasInitialContainerLayout) {
                 SetWindowPos(containerHwnd, HWND_TOP, 0, 0, width, height,
-                             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                             SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS);
             } else {
                 SetWindowPos(containerHwnd, nullptr, 0, 0, width, height,
-                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS | SWP_ASYNCWINDOWPOS);
             }
             hasInitialContainerLayout = true;
         }
@@ -3025,11 +3128,21 @@ private:
     }
 
     void focusNativeControls() {
-        if (containerHwnd && IsWindow(containerHwnd)) {
-            SetFocus(containerHwnd);
+        if (shuttingDown.load() || !hostHwnd || !IsWindow(hostHwnd) || !containerHwnd || !IsWindow(containerHwnd)) {
+            return;
         }
-        if (controller) {
-            controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+        HWND rootWindow = GetAncestor(hostHwnd, GA_ROOT);
+        if (!rootWindow || GetForegroundWindow() != rootWindow) {
+            return;
+        }
+        HWND focused = GetFocus();
+        const bool alreadyFocused = focused && (focused == containerHwnd || IsChild(containerHwnd, focused));
+        if (!alreadyFocused) {
+            if (controller) {
+                controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
+            } else {
+                SetFocus(containerHwnd);
+            }
         }
         if (webView && controlsWebReady.load()) {
             webView->ExecuteScript(
@@ -3192,6 +3305,7 @@ private:
             enqueueSecondary("restore", "", 0);
             controlsWebReady.store(true);
             flushPendingControlsJsonIfReady();
+            requestFocus();
             syncControls();
             return;
         }
@@ -3351,6 +3465,17 @@ private:
     }
 
     void drainMpvEvents() {
+        JavaVM *vm = javaVm;
+        bool attachedJvm = false;
+        if (vm) {
+            JNIEnv *env = nullptr;
+            if (vm->GetEnv((void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED) {
+                if (vm->AttachCurrentThreadAsDaemon((void **)&env, nullptr) == JNI_OK) {
+                    attachedJvm = true;
+                }
+            }
+        }
+
         while (!stopping.load()) {
             runMpvTasks();
             runSecondaryCommands();
@@ -3365,7 +3490,7 @@ private:
                 current = mpv;
             }
             if (!current) {
-                return;
+                break;
             }
 
             const double waitTimeout = hasPendingMpvWork() ? 0.0 : 0.05;
@@ -3375,8 +3500,12 @@ private:
                 controlsSampleRequested.store(true); // MPV_EVENT_PROPERTY_CHANGE or MPV_EVENT_FILE_LOADED
             }
             if (event->event_id == MPV_EVENT_SHUTDOWN) {
-                return;
+                break;
             }
+        }
+
+        if (attachedJvm && vm) {
+            vm->DetachCurrentThread();
         }
     }
 
@@ -3395,7 +3524,7 @@ private:
     }
 
     void sendPlayerEvent(const std::string &type, double value) {
-        if (!eventSink || !eventMethod) return;
+        if (shuttingDown.load() || !eventSink || !eventMethod) return;
         bool didAttach = false;
         JNIEnv *env = jniEnvDidAttach(&didAttach);
         if (!env) return;
@@ -3761,9 +3890,8 @@ LRESULT CALLBACK containerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPA
         case WM_SIZE: {
             LONG w = LOWORD(lParam);
             LONG h = HIWORD(lParam);
-            if (player && player->controller && w > 0 && h > 0) {
-                RECT webBounds = {0, 0, w, h};
-                player->controller->put_Bounds(webBounds);
+            if (player && w > 0 && h > 0) {
+                player->layoutNativeSubviewsAsync();
             }
             return 0;
         }
