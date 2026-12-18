@@ -78,6 +78,7 @@ constexpr UINT WM_NUVIO_SMTC_TASK = WM_APP + 0x4E51;
 constexpr UINT WM_NUVIO_SMTC_QUIT = WM_APP + 0x4E52;
 constexpr UINT WM_NUVIO_WARMUP_QUIT = WM_APP + 0x4E53;
 constexpr UINT_PTR NUVIO_TIMER_ID = 0x4E50;
+constexpr UINT_PTR NUVIO_WEBVIEW_RETRY_TIMER_ID = 0x4E51;
 
 // Caps on waiting for the player's own UI thread during teardown. Exceeding these means that
 // thread is wedged; shutdown gives up rather than blocking the caller forever.
@@ -674,6 +675,7 @@ void registerWindowClasses() {
         containerClass.style = CS_DBLCLKS;
         containerClass.lpfnWndProc = containerWindowProc;
         containerClass.hInstance = gModule;
+        containerClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         containerClass.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
         containerClass.lpszClassName = kContainerWindowClass;
         RegisterClassExW(&containerClass);
@@ -721,9 +723,35 @@ DWORD gWebView2WarmupThreadId = 0;
 std::atomic<HWND> gWebView2WarmupHwnd{nullptr};
 std::atomic_bool gPlayerEverCreated{false};
 std::atomic_bool gWebView2WarmupCancel{false};
+std::atomic_int gActiveWebViewCount{0};
+std::atomic<DWORD> gLastWebView2BrowserPid{0};
 bool gWebView2WarmupStarted = false;
 bool gWebView2WarmupReady = false;
 bool gWebView2WarmupSucceeded = false;
+
+void recordWebView2BrowserPid(ICoreWebView2 *webView) {
+    if (!webView) return;
+    UINT32 pid = 0;
+    if (SUCCEEDED(webView->get_BrowserProcessId(&pid)) && pid != 0) {
+        gLastWebView2BrowserPid.store(static_cast<DWORD>(pid));
+    }
+}
+
+void waitForPreviousWebView2BrowserExit(DWORD maxWaitMs) {
+    if (gActiveWebViewCount.load() > 0) return;
+    DWORD prevPid = gLastWebView2BrowserPid.load();
+    if (prevPid == 0) return;
+    HANDLE proc = OpenProcess(SYNCHRONIZE, FALSE, prevPid);
+    if (!proc) {
+        gLastWebView2BrowserPid.compare_exchange_strong(prevPid, 0);
+        return;
+    }
+    DWORD waitResult = WaitForSingleObject(proc, maxWaitMs);
+    CloseHandle(proc);
+    if (waitResult == WAIT_OBJECT_0) {
+        gLastWebView2BrowserPid.compare_exchange_strong(prevPid, 0);
+    }
+}
 
 LRESULT CALLBACK warmupWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
@@ -784,6 +812,7 @@ void runWebView2WarmupThread(std::string controlsUrl) {
         ComPtr<ICoreWebView2> webView;
         EventRegistrationToken messageToken = {};
         EventRegistrationToken navigationToken = {};
+        bool countedActiveWebView = false;
     };
     auto state = std::make_shared<WarmupState>();
     state->controlsUrl = std::move(controlsUrl);
@@ -829,6 +858,11 @@ void runWebView2WarmupThread(std::string controlsUrl) {
                                             notifyWebView2WarmupReady(false);
                                             PostQuitMessage(0);
                                             return S_OK;
+                                        }
+                                        recordWebView2BrowserPid(state->webView.Get());
+                                        if (!state->countedActiveWebView) {
+                                            state->countedActiveWebView = true;
+                                            gActiveWebViewCount.fetch_add(1);
                                         }
 
                                         state->webView->add_WebMessageReceived(
@@ -908,6 +942,10 @@ void runWebView2WarmupThread(std::string controlsUrl) {
     }
     state->webView.Reset();
     state->environment.Reset();
+    if (state->countedActiveWebView) {
+        state->countedActiveWebView = false;
+        gActiveWebViewCount.fetch_sub(1);
+    }
     if (warmupHwnd && IsWindow(warmupHwnd)) {
         DestroyWindow(warmupHwnd);
     }
@@ -1034,6 +1072,7 @@ public:
         hostHwnd = host;
         gPlayerEverCreated.store(true);
         stopWebView2Warmup();
+        waitForPreviousWebView2BrowserExit(2500);
 
         auto initState = std::make_shared<InitializationState>();
         auto self = shared_from_this();
@@ -1190,7 +1229,24 @@ public:
     void onTimer() {
         if (shuttingDown.load()) return;
         layoutNativeSubviews(/*force=*/false);
+        if (!controlsWebReady.load() && webViewStarting) {
+            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - webViewAttemptStartedAt
+            ).count();
+            if (elapsedMs >= 6000) {
+                scheduleWebViewRetry("WatchdogTimeout", E_FAIL);
+            }
+        }
         syncControls();
+    }
+
+    void onWebViewRetryTimer() {
+        if (messageHwnd) {
+            KillTimer(messageHwnd, NUVIO_WEBVIEW_RETRY_TIMER_ID);
+        }
+        if (!shuttingDown.load() && !controlsWebReady.load() && !activeControlsUrl.empty()) {
+            startWebView(activeControlsUrl);
+        }
     }
 
     void updateControlsJson(const std::string &controlsJson) {
@@ -2302,6 +2358,14 @@ private:
     ComPtr<ICoreWebView2> webView;
     EventRegistrationToken messageToken = {};
     EventRegistrationToken acceleratorToken = {};
+    EventRegistrationToken processFailedToken = {};
+    std::string activeControlsUrl;
+    int webViewRetryAttempt = 0;
+    bool webViewStarting = false;
+    bool countedActiveWebView = false;
+    uint64_t webViewGeneration = 0;
+    std::chrono::steady_clock::time_point webViewAttemptStartedAt{};
+    static constexpr int kMaxWebViewRetries = 8;
 
     // Dedicated STA thread & hidden top-level WS_POPUP window for Windows SMTC.
     std::thread smtcThread;
@@ -2729,13 +2793,14 @@ private:
         lastSmtcPlaybackStatus = -1;
     }
 
-    void cleanupUiResources() {
+    void releaseWebViewResources() {
+        ++webViewGeneration;
         if (messageHwnd) {
-            KillTimer(messageHwnd, NUVIO_TIMER_ID);
+            KillTimer(messageHwnd, NUVIO_WEBVIEW_RETRY_TIMER_ID);
         }
-        {
-            std::lock_guard<std::mutex> lock(uiTaskMutex);
-            uiTasks.clear();
+        if (webView && processFailedToken.value != 0) {
+            webView->remove_ProcessFailed(processFailedToken);
+            processFailedToken.value = 0;
         }
         if (webView && messageToken.value != 0) {
             webView->remove_WebMessageReceived(messageToken);
@@ -2751,6 +2816,46 @@ private:
         }
         webView.Reset();
         environment.Reset();
+        if (countedActiveWebView) {
+            countedActiveWebView = false;
+            gActiveWebViewCount.fetch_sub(1);
+        }
+        controlsWebReady.store(false);
+        controlsScriptInFlight = false;
+        webViewStarting = false;
+    }
+
+    void scheduleWebViewRetry(const char *stage, HRESULT hr) {
+        if (shuttingDown.load()) return;
+        std::fprintf(
+            stderr,
+            "[NuvioCinema] WebView2 %s failed (hr=0x%08lX), attempt %d/%d\n",
+            stage,
+            static_cast<unsigned long>(hr),
+            webViewRetryAttempt,
+            kMaxWebViewRetries
+        );
+        releaseWebViewResources();
+        if (webViewRetryAttempt >= kMaxWebViewRetries || !messageHwnd) {
+            return;
+        }
+        static constexpr UINT kRetryDelaysMs[kMaxWebViewRetries] = {
+            200, 350, 500, 750, 1000, 1500, 2000, 2500
+        };
+        const UINT delayMs = kRetryDelaysMs[webViewRetryAttempt];
+        ++webViewRetryAttempt;
+        SetTimer(messageHwnd, NUVIO_WEBVIEW_RETRY_TIMER_ID, delayMs, nullptr);
+    }
+
+    void cleanupUiResources() {
+        if (messageHwnd) {
+            KillTimer(messageHwnd, NUVIO_TIMER_ID);
+        }
+        {
+            std::lock_guard<std::mutex> lock(uiTaskMutex);
+            uiTasks.clear();
+        }
+        releaseWebViewResources();
         if (containerHwnd) {
             DestroyWindow(containerHwnd);
             containerHwnd = nullptr;
@@ -2814,17 +2919,30 @@ private:
     }
 
     void startWebView(const std::string &controlsUrl) {
-        std::wstring userDataDir = webViewUserDataDirectory();
+        activeControlsUrl = controlsUrl;
+        webViewStarting = true;
+        webViewAttemptStartedAt = std::chrono::steady_clock::now();
+        const uint64_t generation = webViewGeneration;
+
+        std::wstring userDataDir;
+        try {
+            userDataDir = webViewUserDataDirectory();
+        } catch (const std::exception &error) {
+            std::fprintf(stderr, "[NuvioCinema] webViewUserDataDirectory failed: %s\n", error.what());
+            scheduleWebViewRetry("UserDataDir", E_FAIL);
+            return;
+        }
         auto weakSelf = weak_from_this();
         HRESULT result = CreateCoreWebView2EnvironmentWithOptions(
             nullptr,
             userDataDir.c_str(),
             nullptr,
             Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-                [weakSelf, controlsUrl](HRESULT envResult, ICoreWebView2Environment *createdEnvironment) -> HRESULT {
+                [weakSelf, controlsUrl, generation](HRESULT envResult, ICoreWebView2Environment *createdEnvironment) -> HRESULT {
                     auto self = weakSelf.lock();
-                    if (!self || self->shuttingDown.load()) return S_OK;
+                    if (!self || self->shuttingDown.load() || self->webViewGeneration != generation) return S_OK;
                     if (FAILED(envResult) || !createdEnvironment) {
+                        self->scheduleWebViewRetry("CreateEnvironmentCompleted", FAILED(envResult) ? envResult : E_FAIL);
                         return S_OK;
                     }
                     self->environment = createdEnvironment;
@@ -2832,14 +2950,30 @@ private:
                     HRESULT controllerResult = createdEnvironment->CreateCoreWebView2Controller(
                         self->containerHwnd,
                         Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                            [controllerWeakSelf, controlsUrl](HRESULT controllerResult, ICoreWebView2Controller *createdController) -> HRESULT {
+                            [controllerWeakSelf, controlsUrl, generation](HRESULT controllerResult, ICoreWebView2Controller *createdController) -> HRESULT {
                                 auto controllerSelf = controllerWeakSelf.lock();
-                                if (!controllerSelf || controllerSelf->shuttingDown.load()) return S_OK;
+                                if (!controllerSelf || controllerSelf->shuttingDown.load() || controllerSelf->webViewGeneration != generation) {
+                                    if (createdController) {
+                                        createdController->Close();
+                                    }
+                                    return S_OK;
+                                }
                                 if (FAILED(controllerResult) || !createdController) {
+                                    controllerSelf->scheduleWebViewRetry("CreateControllerCompleted", FAILED(controllerResult) ? controllerResult : E_FAIL);
                                     return S_OK;
                                 }
                                 controllerSelf->controller = createdController;
                                 createdController->get_CoreWebView2(&controllerSelf->webView);
+                                if (!controllerSelf->webView) {
+                                    controllerSelf->scheduleWebViewRetry("GetCoreWebView2", E_POINTER);
+                                    return S_OK;
+                                }
+
+                                recordWebView2BrowserPid(controllerSelf->webView.Get());
+                                if (!controllerSelf->countedActiveWebView) {
+                                    controllerSelf->countedActiveWebView = true;
+                                    gActiveWebViewCount.fetch_add(1);
+                                }
 
                                 ComPtr<ICoreWebView2Controller2> controller2;
                                 if (SUCCEEDED(createdController->QueryInterface(IID_PPV_ARGS(&controller2))) && controller2) {
@@ -2848,86 +2982,117 @@ private:
                                 }
 
                                 ComPtr<ICoreWebView2Settings> settings;
-                                if (controllerSelf->webView && SUCCEEDED(controllerSelf->webView->get_Settings(&settings)) && settings) {
+                                if (SUCCEEDED(controllerSelf->webView->get_Settings(&settings)) && settings) {
                                     settings->put_AreDefaultContextMenusEnabled(FALSE);
                                     settings->put_IsStatusBarEnabled(FALSE);
                                 }
 
-                                if (controllerSelf->webView) {
-                                    auto acceleratorWeakSelf = controllerWeakSelf;
-                                    controllerSelf->controller->add_AcceleratorKeyPressed(
-                                        Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
-                                            [acceleratorWeakSelf](ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *args) -> HRESULT {
-                                                auto acceleratorSelf = acceleratorWeakSelf.lock();
-                                                if (!acceleratorSelf || acceleratorSelf->shuttingDown.load() || !args) return S_OK;
-
-                                                COREWEBVIEW2_KEY_EVENT_KIND keyEventKind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
-                                                UINT virtualKey = 0;
-                                                args->get_KeyEventKind(&keyEventKind);
-                                                args->get_VirtualKey(&virtualKey);
-                                                if (virtualKey == VK_F8 &&
-                                                    keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
-                                                    !(GetKeyState(VK_CONTROL) & 0x8000) &&
-                                                    !(GetKeyState(VK_MENU) & 0x8000) &&
-                                                    !(GetKeyState(VK_SHIFT) & 0x8000)) {
-                                                    args->put_Handled(TRUE);
-                                                    COREWEBVIEW2_PHYSICAL_KEY_STATUS physicalStatus{};
-                                                    args->get_PhysicalKeyStatus(&physicalStatus);
-                                                    if (!physicalStatus.WasKeyDown && acceleratorSelf->webView) {
-                                                        acceleratorSelf->webView->ExecuteScript(
-                                                            L"if(window.cinemaToggleDiagnostics){window.cinemaToggleDiagnostics();}", nullptr);
+                                auto processFailedWeakSelf = controllerWeakSelf;
+                                controllerSelf->webView->add_ProcessFailed(
+                                    Callback<ICoreWebView2ProcessFailedEventHandler>(
+                                        [processFailedWeakSelf, generation](ICoreWebView2 *, ICoreWebView2ProcessFailedEventArgs *args) -> HRESULT {
+                                            auto failedSelf = processFailedWeakSelf.lock();
+                                            if (!failedSelf || failedSelf->shuttingDown.load() || failedSelf->webViewGeneration != generation) return S_OK;
+                                            COREWEBVIEW2_PROCESS_FAILED_KIND kind = COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED;
+                                            if (args) {
+                                                args->get_ProcessFailedKind(&kind);
+                                            }
+                                            if (kind == COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED ||
+                                                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED ||
+                                                kind == COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE) {
+                                                failedSelf->postUiTask([processFailedWeakSelf, generation]() {
+                                                    if (auto target = processFailedWeakSelf.lock()) {
+                                                        if (!target->shuttingDown.load() && target->webViewGeneration == generation) {
+                                                            target->scheduleWebViewRetry("ProcessFailed", E_FAIL);
+                                                        }
                                                     }
-                                                    return S_OK;
-                                                }
-                                                if (
-                                                    virtualKey == VK_F11 &&
-                                                    (
-                                                        keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
-                                                        keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
-                                                    )
-                                                ) {
-                                                    args->put_Handled(TRUE);
-                                                    acceleratorSelf->sendPlayerEvent("toggleFullscreen", 0.0);
-                                                }
-                                                return S_OK;
+                                                });
                                             }
-                                        ).Get(),
-                                        &controllerSelf->acceleratorToken
-                                    );
+                                            return S_OK;
+                                        }
+                                    ).Get(),
+                                    &controllerSelf->processFailedToken
+                                );
 
-                                    auto messageWeakSelf = controllerWeakSelf;
-                                    controllerSelf->webView->add_WebMessageReceived(
-                                        Callback<ICoreWebView2WebMessageReceivedEventHandler>(
-                                            [messageWeakSelf](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
-                                                auto messageSelf = messageWeakSelf.lock();
-                                                if (!messageSelf || messageSelf->shuttingDown.load() || !args) return S_OK;
-                                                PWSTR messageJson = nullptr;
-                                                if (SUCCEEDED(args->get_WebMessageAsJson(&messageJson)) && messageJson) {
-                                                    std::wstring payload(messageJson);
-                                                    CoTaskMemFree(messageJson);
-                                                    messageSelf->handleWebMessage(payload);
+                                auto acceleratorWeakSelf = controllerWeakSelf;
+                                controllerSelf->controller->add_AcceleratorKeyPressed(
+                                    Callback<ICoreWebView2AcceleratorKeyPressedEventHandler>(
+                                        [acceleratorWeakSelf](ICoreWebView2Controller *, ICoreWebView2AcceleratorKeyPressedEventArgs *args) -> HRESULT {
+                                            auto acceleratorSelf = acceleratorWeakSelf.lock();
+                                            if (!acceleratorSelf || acceleratorSelf->shuttingDown.load() || !args) return S_OK;
+
+                                            COREWEBVIEW2_KEY_EVENT_KIND keyEventKind = COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN;
+                                            UINT virtualKey = 0;
+                                            args->get_KeyEventKind(&keyEventKind);
+                                            args->get_VirtualKey(&virtualKey);
+                                            if (virtualKey == VK_F8 &&
+                                                keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN &&
+                                                !(GetKeyState(VK_CONTROL) & 0x8000) &&
+                                                !(GetKeyState(VK_MENU) & 0x8000) &&
+                                                !(GetKeyState(VK_SHIFT) & 0x8000)) {
+                                                args->put_Handled(TRUE);
+                                                COREWEBVIEW2_PHYSICAL_KEY_STATUS physicalStatus{};
+                                                args->get_PhysicalKeyStatus(&physicalStatus);
+                                                if (!physicalStatus.WasKeyDown && acceleratorSelf->webView) {
+                                                    acceleratorSelf->webView->ExecuteScript(
+                                                        L"if(window.cinemaToggleDiagnostics){window.cinemaToggleDiagnostics();}", nullptr);
                                                 }
                                                 return S_OK;
                                             }
-                                        ).Get(),
-                                        &controllerSelf->messageToken
-                                    );
-                                    controllerSelf->layoutNativeSubviews(/*force=*/true);
-                                    std::wstring url = toWide(controlsUrl);
-                                    controllerSelf->webView->Navigate(url.c_str());
-                                    controllerSelf->requestFocus();
+                                            if (
+                                                virtualKey == VK_F11 &&
+                                                (
+                                                    keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN ||
+                                                    keyEventKind == COREWEBVIEW2_KEY_EVENT_KIND_SYSTEM_KEY_DOWN
+                                                )
+                                            ) {
+                                                args->put_Handled(TRUE);
+                                                acceleratorSelf->sendPlayerEvent("toggleFullscreen", 0.0);
+                                            }
+                                            return S_OK;
+                                        }
+                                    ).Get(),
+                                    &controllerSelf->acceleratorToken
+                                );
+
+                                auto messageWeakSelf = controllerWeakSelf;
+                                controllerSelf->webView->add_WebMessageReceived(
+                                    Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+                                        [messageWeakSelf](ICoreWebView2 *, ICoreWebView2WebMessageReceivedEventArgs *args) -> HRESULT {
+                                            auto messageSelf = messageWeakSelf.lock();
+                                            if (!messageSelf || messageSelf->shuttingDown.load() || !args) return S_OK;
+                                            PWSTR messageJson = nullptr;
+                                            if (SUCCEEDED(args->get_WebMessageAsJson(&messageJson)) && messageJson) {
+                                                std::wstring payload(messageJson);
+                                                CoTaskMemFree(messageJson);
+                                                messageSelf->handleWebMessage(payload);
+                                            }
+                                            return S_OK;
+                                        }
+                                    ).Get(),
+                                    &controllerSelf->messageToken
+                                );
+                                controllerSelf->layoutNativeSubviews(/*force=*/true);
+                                std::wstring url = toWide(controlsUrl);
+                                HRESULT navResult = controllerSelf->webView->Navigate(url.c_str());
+                                if (FAILED(navResult)) {
+                                    controllerSelf->scheduleWebViewRetry("Navigate", navResult);
+                                    return S_OK;
                                 }
+                                controllerSelf->requestFocus();
                                 return S_OK;
                             }
                         ).Get()
                     );
-                    (void)controllerResult;
+                    if (FAILED(controllerResult)) {
+                        self->scheduleWebViewRetry("CreateController", controllerResult);
+                    }
                     return S_OK;
                 }
             ).Get()
         );
         if (FAILED(result)) {
-            throw std::runtime_error(hresultMessage("CreateCoreWebView2EnvironmentWithOptions", result));
+            scheduleWebViewRetry("CreateEnvironment", result);
         }
     }
 
@@ -3125,6 +3290,15 @@ private:
             controller->put_Bounds(webBounds);
             controller->put_IsVisible(TRUE);
         }
+        if (containerHwnd && controller) {
+            HWND mpvChild = FindWindowExW(containerHwnd, nullptr, L"mpv", nullptr);
+            if (mpvChild) {
+                SetWindowPos(
+                    mpvChild, HWND_BOTTOM, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+                );
+            }
+        }
     }
 
     void focusNativeControls() {
@@ -3302,6 +3476,8 @@ private:
             return;
         }
         if (type == "controlsReady") {
+            webViewRetryAttempt = 0;
+            webViewStarting = false;
             enqueueSecondary("restore", "", 0);
             controlsWebReady.store(true);
             flushPendingControlsJsonIfReady();
@@ -3835,7 +4011,14 @@ LRESULT CALLBACK messageWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
             if (player) player->processUiTasks();
             return 0;
         case WM_TIMER:
-            if (player && wParam == NUVIO_TIMER_ID) player->onTimer();
+            if (player && wParam == NUVIO_TIMER_ID) {
+                player->onTimer();
+                return 0;
+            }
+            if (player && wParam == NUVIO_WEBVIEW_RETRY_TIMER_ID) {
+                player->onWebViewRetryTimer();
+                return 0;
+            }
             return 0;
         case WM_NCDESTROY:
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
@@ -3877,10 +4060,38 @@ LRESULT CALLBACK containerWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPA
     }
     auto *player = reinterpret_cast<WindowsMpvWebPlayer *>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     switch (message) {
+        case WM_MOUSEACTIVATE:
+            if (player && !player->controlsWebReady.load()) {
+                SetFocus(hwnd);
+                return MA_ACTIVATE;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
+        case WM_LBUTTONDOWN:
+            if (player && !player->controlsWebReady.load()) {
+                SetFocus(hwnd);
+                return 0;
+            }
+            return DefWindowProcW(hwnd, message, wParam, lParam);
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN:
             if (wParam == VK_F11) {
                 if (player) player->sendPlayerEvent("toggleFullscreen", 0.0);
+                return 0;
+            }
+            if (wParam == VK_ESCAPE) {
+                if (player) player->sendPlayerEvent("back", 0.0);
+                return 0;
+            }
+            if (wParam == VK_SPACE) {
+                if (player) player->sendPlayerEvent("keyboardToggle", 0.0);
+                return 0;
+            }
+            if (wParam == VK_LEFT) {
+                if (player) player->sendPlayerEvent("keyboardSeekBack", 0.0);
+                return 0;
+            }
+            if (wParam == VK_RIGHT) {
+                if (player) player->sendPlayerEvent("keyboardSeekForward", 0.0);
                 return 0;
             }
             return DefWindowProcW(hwnd, message, wParam, lParam);
